@@ -69,8 +69,9 @@ use windows::Win32::Media::MediaFoundation::{
     D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC, D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE,
     D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE, D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_0,
     D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_H264,
-    D3D12_VIDEO_ENCODER_SUPPORT_FLAG_GENERAL_SUPPORT_OK, ID3D12VideoDevice3,
-    ID3D12VideoEncodeCommandList2, ID3D12VideoEncoder, ID3D12VideoEncoderHeap,
+    D3D12_VIDEO_ENCODER_SUPPORT_FLAG_GENERAL_SUPPORT_OK,
+    D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS,
+    ID3D12VideoDevice3, ID3D12VideoEncodeCommandList2, ID3D12VideoEncoder, ID3D12VideoEncoderHeap,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
@@ -247,13 +248,27 @@ fn transition(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
+    transition_subresource(
+        resource,
+        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        before,
+        after,
+    )
+}
+
+fn transition_subresource(
+    resource: &ID3D12Resource,
+    subresource: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                 pResource: borrowed(resource),
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),
@@ -299,12 +314,17 @@ fn buffer(
     resource.context("no buffer returned")
 }
 
-fn reference_texture(device: &ID3D12Device, width: u32, height: u32) -> Result<ID3D12Resource> {
+fn reference_texture(
+    device: &ID3D12Device,
+    width: u32,
+    height: u32,
+    slices: u16,
+) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(width),
         Height: height,
-        DepthOrArraySize: 1,
+        DepthOrArraySize: slices,
         MipLevels: 1,
         Format: DXGI_FORMAT_NV12,
         SampleDesc: DXGI_SAMPLE_DESC {
@@ -410,6 +430,7 @@ pub struct D3d12H264Encoder {
     encoder: ID3D12VideoEncoder,
     heap: ID3D12VideoEncoderHeap,
     references: [ID3D12Resource; 2],
+    reference_array: bool,
     bitstream: ID3D12Resource,
     bitstream_readback: ID3D12Resource,
     bitstream_size: u64,
@@ -524,6 +545,9 @@ impl D3d12H264Encoder {
             support.ValidationFlags.0
         );
 
+        let reference_array = support.SupportFlags.0
+            & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS.0
+            != 0;
         let encoder: ID3D12VideoEncoder = unsafe {
             video
                 .CreateVideoEncoder(&D3D12_VIDEO_ENCODER_DESC {
@@ -605,10 +629,19 @@ impl D3d12H264Encoder {
         Ok(D3d12H264Encoder {
             pool: InputPool::unregistered(device, width, height, PixelFormat::Nv12, pool_size)
                 .context("creating input textures")?,
-            references: [
-                reference_texture(device, width, height).context("creating a reference texture")?,
-                reference_texture(device, width, height).context("creating a reference texture")?,
-            ],
+            references: if reference_array {
+                let array = reference_texture(device, width, height, 2)
+                    .context("creating the reference texture array")?;
+                [array.clone(), array]
+            } else {
+                [
+                    reference_texture(device, width, height, 1)
+                        .context("creating a reference texture")?,
+                    reference_texture(device, width, height, 1)
+                        .context("creating a reference texture")?,
+                ]
+            },
+            reference_array,
             bitstream: buffer(
                 device,
                 bitstream_size,
@@ -727,7 +760,8 @@ impl D3d12H264Encoder {
         };
         let mut reference_textures: [Option<ID3D12Resource>; 1] =
             [Some(self.references[previous].clone())];
-        let mut reference_subresources = [0u32];
+        let slice = |i: usize| if self.reference_array { i as u32 } else { 0 };
+        let mut reference_subresources = [slice(previous)];
         let flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
         let input_arguments = D3D12_VIDEO_ENCODER_ENCODEFRAME_INPUT_ARGUMENTS {
             SequenceControlDesc: D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_DESC {
@@ -786,7 +820,7 @@ impl D3d12H264Encoder {
             },
             ReconstructedPicture: D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE {
                 pReconstructedPicture: borrowed(&self.references[current]),
-                ReconstructedPictureSubresource: 0,
+                ReconstructedPictureSubresource: slice(current),
             },
             EncoderOutputMetadata: D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER {
                 pBuffer: borrowed(&self.layout),
@@ -822,21 +856,33 @@ impl D3d12H264Encoder {
         let common = D3D12_RESOURCE_STATE_COMMON;
         let read = D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ;
         let write = D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE;
+        let reference = |i: usize, from, to| -> Vec<D3D12_RESOURCE_BARRIER> {
+            if self.reference_array {
+                [i as u32, i as u32 + 2]
+                    .into_iter()
+                    .map(|subresource| {
+                        transition_subresource(&self.references[i], subresource, from, to)
+                    })
+                    .collect()
+            } else {
+                vec![transition(&self.references[i], from, to)]
+            }
+        };
         let mut before = vec![
             transition(input, common, read),
-            transition(&self.references[current], common, write),
             transition(&self.bitstream, common, write),
             transition(&self.layout, common, write),
         ];
+        before.extend(reference(current, common, write));
         let mut after = vec![
             transition(input, read, common),
-            transition(&self.references[current], write, common),
             transition(&self.bitstream, write, common),
             transition(&self.resolved, write, common),
         ];
+        after.extend(reference(current, write, common));
         if !idr {
-            before.push(transition(&self.references[previous], common, read));
-            after.push(transition(&self.references[previous], read, common));
+            before.extend(reference(previous, common, read));
+            after.extend(reference(previous, read, common));
         }
         let middle = [
             transition(&self.layout, write, read),
