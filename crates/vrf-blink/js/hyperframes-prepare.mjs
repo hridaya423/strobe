@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -66,7 +66,6 @@ const tag = `<script>${runtime.replaceAll('</script', '<\\/script')}</script>`;
 const head = html.search(/<head[^>]*>/i);
 const afterHead = head < 0 ? 0 : head + html.slice(head).indexOf('>') + 1;
 writeFileSync(join(serveDir, 'index.html'), html.slice(0, afterHead) + tag + html.slice(afterHead));
-symlinkSync('../plan/video-frames', join(serveDir, '__hyperframes_video_frames'));
 writeFileSync(join(outDir, 'early-stub.js'), earlyStub);
 
 const videosPath = join(planDir, 'meta/videos.json');
@@ -89,6 +88,8 @@ const shown = (id, framePath) => {
 const frames = Array.from({ length: planned.totalFrames }, (_, frame) =>
   table ? [...table.getActiveFramePayloads(frame / fps)].map(([id, payload]) => [id, shown(id, payload.framePath)]) : [],
 );
+const videoFrames = join(planDir, 'video-frames');
+if (existsSync(videoFrames)) renameSync(videoFrames, join(serveDir, '__hyperframes_video_frames'));
 
 const attribute = (tag, name) => tag.match(new RegExp(`\\s${name}="([^"]*)"`))?.[1];
 const collectTracks = (file, offset, limit) => {
