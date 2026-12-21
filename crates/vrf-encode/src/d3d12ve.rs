@@ -5,20 +5,19 @@ use anyhow::{Context, Result, ensure};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE_COPY,
-    D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_COMMAND_LIST_FLAG_NONE, D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0,
     D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE,
-    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ,
+    D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12CommandQueue, ID3D12Device, ID3D12Device4, ID3D12Fence, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Device4, ID3D12Fence, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_FORMAT_UNKNOWN, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -77,7 +76,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::core::Interface;
 
 use crate::bitstream;
-use crate::nvenc::{InputPool, PixelFormat};
+use crate::nvenc::{InputPool, PixelFormat, PoolFrame};
 use crate::{
     Codec, ColourSpace, Encoder, EncoderConfig, EncoderFrame, Matrix, Packet, Quality, Range,
     Rational, StreamInfo,
@@ -86,6 +85,8 @@ use crate::{
 const LOG2_MAX_FRAME_NUM_MINUS4: u8 = 4;
 const SPS_ID: u32 = 0;
 const PPS_ID: u32 = 0;
+const FRAMES_IN_FLIGHT: usize = 4;
+const RESOLVED_METADATA_SIZE: u64 = 4096;
 
 struct Bits {
     bytes: Vec<u8>,
@@ -276,12 +277,20 @@ fn transition_subresource(
     }
 }
 
-fn buffer(
-    device: &ID3D12Device,
-    size: u64,
-    heap: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE,
-    state: D3D12_RESOURCE_STATES,
-) -> Result<ID3D12Resource> {
+fn buffer(device: &ID3D12Device, size: u64, cpu_readable: bool) -> Result<ID3D12Resource> {
+    let heap = if cpu_readable {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -300,13 +309,10 @@ fn buffer(
     let mut resource: Option<ID3D12Resource> = None;
     unsafe {
         device.CreateCommittedResource(
-            &D3D12_HEAP_PROPERTIES {
-                Type: heap,
-                ..Default::default()
-            },
+            &heap,
             D3D12_HEAP_FLAG_NONE,
             &desc,
-            state,
+            D3D12_RESOURCE_STATE_COMMON,
             None,
             &mut resource,
         )?;
@@ -393,37 +399,46 @@ pub fn video_devices() -> Result<Vec<(String, ID3D12Device)>> {
     Ok(found)
 }
 
-struct Queue {
-    queue: ID3D12CommandQueue,
+struct Slot {
     allocator: ID3D12CommandAllocator,
+    bitstream: ID3D12Resource,
+    resolved: ID3D12Resource,
 }
 
-impl Queue {
-    fn new(
-        device: &ID3D12Device,
-        kind: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
-    ) -> Result<Queue> {
-        Ok(Queue {
-            queue: unsafe {
-                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: kind,
-                    ..Default::default()
-                })?
-            },
-            allocator: unsafe { device.CreateCommandAllocator(kind)? },
-        })
+struct Flight {
+    slot: usize,
+    fence_value: u64,
+    pts: Rational,
+    idr: bool,
+    _frame: PoolFrame,
+}
+
+fn read<T>(buffer: &ID3D12Resource, bytes: usize, take: impl FnOnce(*const u8) -> T) -> Result<T> {
+    unsafe {
+        let mut at = std::ptr::null_mut();
+        buffer.Map(
+            0,
+            Some(&D3D12_RANGE {
+                Begin: 0,
+                End: bytes,
+            }),
+            Some(&mut at),
+        )?;
+        let value = take(at.cast_const().cast());
+        buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        Ok(value)
     }
 }
 
 /// An H.264 Main profile encoder on D3D12 Video Encode: constant QP, one reference frame, no
-/// B-frames. Each `submit` encodes and reads back one frame before it returns.
+/// B-frames. Up to four frames are on the GPU at once, so `drain` returns a packet some frames
+/// after its `submit`, and `flush` waits for the rest. The encoder holds fewer input frames
+/// between calls than its pool has.
 pub struct D3d12H264Encoder {
     config: EncoderConfig,
     pool: InputPool,
-    video_queue: Queue,
-    video_list: ID3D12VideoEncodeCommandList2,
-    copy_queue: Queue,
-    copy_list: ID3D12GraphicsCommandList,
+    queue: ID3D12CommandQueue,
+    list: ID3D12VideoEncodeCommandList2,
     fence: ID3D12Fence,
     fence_value: u64,
     event: HANDLE,
@@ -431,12 +446,10 @@ pub struct D3d12H264Encoder {
     heap: ID3D12VideoEncoderHeap,
     references: [ID3D12Resource; 2],
     reference_array: bool,
-    bitstream: ID3D12Resource,
-    bitstream_readback: ID3D12Resource,
-    bitstream_size: u64,
     layout: ID3D12Resource,
-    resolved: ID3D12Resource,
-    resolved_readback: ID3D12Resource,
+    slots: Vec<Slot>,
+    flights: VecDeque<Flight>,
+    bitstream_size: u64,
     level: u32,
     quantisers: (u32, u32),
     in_gop: u32,
@@ -602,27 +615,29 @@ impl D3d12H264Encoder {
         let layout_size = u64::from(requirements.MaxEncoderOutputMetadataBufferSize).max(4096);
         let bitstream_size = (u64::from(width) * u64::from(height) * 3 / 2).next_multiple_of(4096);
 
-        let video_queue = Queue::new(device, D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE)
-            .context("creating the video encode queue")?;
-        let copy_queue =
-            Queue::new(device, D3D12_COMMAND_LIST_TYPE_COPY).context("creating the copy queue")?;
+        let kind = D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE;
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: kind,
+                ..Default::default()
+            })
+        }
+        .context("creating the video encode queue")?;
         let device4: ID3D12Device4 = device.cast()?;
-        let video_list: ID3D12VideoEncodeCommandList2 = unsafe {
-            device4.CreateCommandList1(
-                0,
-                D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE,
-                D3D12_COMMAND_LIST_FLAG_NONE,
-            )
-        }
-        .context("creating the video encode list")?;
-        let copy_list: ID3D12GraphicsCommandList = unsafe {
-            device4.CreateCommandList1(
-                0,
-                D3D12_COMMAND_LIST_TYPE_COPY,
-                D3D12_COMMAND_LIST_FLAG_NONE,
-            )
-        }
-        .context("creating the copy list")?;
+        let list: ID3D12VideoEncodeCommandList2 =
+            unsafe { device4.CreateCommandList1(0, kind, D3D12_COMMAND_LIST_FLAG_NONE) }
+                .context("creating the video encode list")?;
+        let slots = (0..pool_size.clamp(1, FRAMES_IN_FLIGHT))
+            .map(|_| {
+                Ok(Slot {
+                    allocator: unsafe { device.CreateCommandAllocator(kind)? },
+                    bitstream: buffer(device, bitstream_size, true)
+                        .context("creating a bitstream buffer")?,
+                    resolved: buffer(device, RESOLVED_METADATA_SIZE, true)
+                        .context("creating a resolved buffer")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         let event = unsafe { CreateEventW(None, false, false, None)? };
 
@@ -642,47 +657,13 @@ impl D3d12H264Encoder {
                 ]
             },
             reference_array,
-            bitstream: buffer(
-                device,
-                bitstream_size,
-                D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_RESOURCE_STATE_COMMON,
-            )
-            .context("creating the bitstream buffer")?,
-            bitstream_readback: buffer(
-                device,
-                bitstream_size,
-                D3D12_HEAP_TYPE_READBACK,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )
-            .context("creating the bitstream readback")?,
-            layout: buffer(
-                device,
-                layout_size,
-                D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_RESOURCE_STATE_COMMON,
-            )
-            .context("creating the layout buffer")?,
-            resolved: buffer(
-                device,
-                layout_size,
-                D3D12_HEAP_TYPE_DEFAULT,
-                D3D12_RESOURCE_STATE_COMMON,
-            )
-            .context("creating the resolved buffer")?,
-            resolved_readback: buffer(
-                device,
-                layout_size,
-                D3D12_HEAP_TYPE_READBACK,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )
-            .context("creating the resolved readback")?,
+            flights: VecDeque::with_capacity(slots.len()),
+            slots,
+            layout: buffer(device, layout_size, false).context("creating the layout buffer")?,
             bitstream_size,
             config: config.clone(),
-            video_queue,
-            video_list,
-            copy_queue,
-            copy_list,
+            queue,
+            list,
             fence,
             fence_value: 0,
             event,
@@ -702,6 +683,59 @@ impl D3d12H264Encoder {
         &self.pool
     }
 
+    /// Submits a frame, as an IDR frame if `keyframe` is set. The keyframe interval counts from
+    /// the last IDR frame.
+    pub fn submit_keyframe(
+        &mut self,
+        frame: EncoderFrame,
+        pts: Rational,
+        keyframe: bool,
+    ) -> Result<()> {
+        let EncoderFrame::D3d12(frame) = frame;
+        ensure!(
+            frame.pool_is(&self.pool),
+            "the frame comes from another encoder's pool"
+        );
+        ensure!(
+            self.last_pts
+                .is_none_or(|last| i128::from(pts.num) * i128::from(last.den)
+                    > i128::from(last.num) * i128::from(pts.den)),
+            "pts must increase with every frame"
+        );
+        self.collect_finished()?;
+        if let Some(ready) = &frame.ready {
+            unsafe { self.queue.Wait(&ready.fence, ready.value)? };
+        }
+        if keyframe {
+            self.in_gop = 0;
+        }
+        let idr = self.in_gop == 0;
+        let slot = self
+            .flights
+            .back()
+            .map_or(0, |flight| (flight.slot + 1) % self.slots.len());
+        let fence_value = self.encode(frame.resource(), slot, idr)?;
+        self.flights.push_back(Flight {
+            slot,
+            fence_value,
+            pts,
+            idr,
+            _frame: frame,
+        });
+        self.last_pts = Some(pts);
+        self.in_gop += 1;
+        if idr {
+            self.idr_id = (self.idr_id + 1) % 65536;
+        }
+        if self.in_gop >= self.config.keyframe_interval.max(1) {
+            self.in_gop = 0;
+        }
+        while self.flights.len() >= self.slots.len() {
+            self.collect()?;
+        }
+        Ok(())
+    }
+
     fn wait(&self, value: u64) -> Result<()> {
         unsafe {
             if self.fence.GetCompletedValue() < value {
@@ -712,7 +746,13 @@ impl D3d12H264Encoder {
         Ok(())
     }
 
-    fn encode(&mut self, input: &ID3D12Resource, idr: bool) -> Result<Vec<u8>> {
+    fn encode(&mut self, input: &ID3D12Resource, slot: usize, idr: bool) -> Result<u64> {
+        let Slot {
+            allocator,
+            bitstream,
+            resolved,
+        } = &self.slots[slot];
+        let layout = &self.layout;
         let (width, height) = (self.config.width, self.config.height);
         let current = (self.in_gop % 2) as usize;
         let previous = 1 - current;
@@ -815,7 +855,7 @@ impl D3d12H264Encoder {
         };
         let output_arguments = D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS {
             Bitstream: D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM {
-                pBuffer: borrowed(&self.bitstream),
+                pBuffer: borrowed(bitstream),
                 FrameStartOffset: 0,
             },
             ReconstructedPicture: D3D12_VIDEO_ENCODER_RECONSTRUCTED_PICTURE {
@@ -823,7 +863,7 @@ impl D3d12H264Encoder {
                 ReconstructedPictureSubresource: slice(current),
             },
             EncoderOutputMetadata: D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER {
-                pBuffer: borrowed(&self.layout),
+                pBuffer: borrowed(layout),
                 Offset: 0,
             },
         };
@@ -842,13 +882,13 @@ impl D3d12H264Encoder {
                 Height: height,
             },
             HWLayoutMetadata: D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER {
-                pBuffer: borrowed(&self.layout),
+                pBuffer: borrowed(layout),
                 Offset: 0,
             },
         };
         let resolve_output = D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS {
             ResolvedLayoutMetadata: D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER {
-                pBuffer: borrowed(&self.resolved),
+                pBuffer: borrowed(resolved),
                 Offset: 0,
             },
         };
@@ -870,14 +910,14 @@ impl D3d12H264Encoder {
         };
         let mut before = vec![
             transition(input, common, read),
-            transition(&self.bitstream, common, write),
-            transition(&self.layout, common, write),
+            transition(bitstream, common, write),
+            transition(layout, common, write),
         ];
         before.extend(reference(current, common, write));
         let mut after = vec![
             transition(input, read, common),
-            transition(&self.bitstream, write, common),
-            transition(&self.resolved, write, common),
+            transition(bitstream, write, common),
+            transition(resolved, write, common),
         ];
         after.extend(reference(current, write, common));
         if !idr {
@@ -885,94 +925,55 @@ impl D3d12H264Encoder {
             after.extend(reference(previous, read, common));
         }
         let middle = [
-            transition(&self.layout, write, read),
-            transition(&self.resolved, common, write),
+            transition(layout, write, read),
+            transition(resolved, common, write),
         ];
-        let layout_back = [transition(&self.layout, read, common)];
+        let layout_back = [transition(layout, read, common)];
 
         unsafe {
-            self.video_queue
-                .allocator
+            allocator
                 .Reset()
                 .context("resetting the encode allocator")?;
-            self.video_list
-                .Reset(&self.video_queue.allocator)
+            self.list
+                .Reset(allocator)
                 .context("resetting the encode list")?;
-            self.video_list.ResourceBarrier(&before);
-            self.video_list.EncodeFrame(
+            self.list.ResourceBarrier(&before);
+            self.list.EncodeFrame(
                 &self.encoder,
                 &self.heap,
                 &input_arguments,
                 &output_arguments,
             );
-            self.video_list.ResourceBarrier(&middle);
-            self.video_list
+            self.list.ResourceBarrier(&middle);
+            self.list
                 .ResolveEncoderOutputMetadata(&resolve_input, &resolve_output);
-            self.video_list.ResourceBarrier(&after);
-            self.video_list.ResourceBarrier(&layout_back);
-            self.video_list.Close().context(
+            self.list.ResourceBarrier(&after);
+            self.list.ResourceBarrier(&layout_back);
+            self.list.Close().context(
                 "closing the encode list (a recording error in EncodeFrame or the barriers)",
             )?;
-            self.video_queue
-                .queue
-                .ExecuteCommandLists(&[Some(self.video_list.cast::<ID3D12CommandList>()?)]);
+            self.queue
+                .ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
             self.fence_value += 1;
-            self.video_queue
-                .queue
-                .Signal(&self.fence, self.fence_value)?;
-
-            self.copy_queue
-                .queue
-                .Wait(&self.fence, self.fence_value)
-                .context("copy queue wait")?;
-            self.copy_queue
-                .allocator
-                .Reset()
-                .context("resetting the copy allocator")?;
-            self.copy_list
-                .Reset(&self.copy_queue.allocator, None)
-                .context("resetting the copy list")?;
-            self.copy_list.CopyBufferRegion(
-                &self.resolved_readback,
-                0,
-                &self.resolved,
-                0,
-                size_of::<D3D12_VIDEO_ENCODER_OUTPUT_METADATA>() as u64,
-            );
-            self.copy_list.CopyBufferRegion(
-                &self.bitstream_readback,
-                0,
-                &self.bitstream,
-                0,
-                self.bitstream_size,
-            );
-            self.copy_list.Close().context("closing the copy list")?;
-            self.copy_queue
-                .queue
-                .ExecuteCommandLists(&[Some(self.copy_list.cast::<ID3D12CommandList>()?)]);
-            self.fence_value += 1;
-            self.copy_queue
-                .queue
-                .Signal(&self.fence, self.fence_value)?;
+            self.queue.Signal(&self.fence, self.fence_value)?;
         }
-        self.wait(self.fence_value)?;
+        Ok(self.fence_value)
+    }
 
-        let metadata = unsafe {
-            let mut at = std::ptr::null_mut();
-            self.resolved_readback.Map(
-                0,
-                Some(&D3D12_RANGE {
-                    Begin: 0,
-                    End: size_of::<D3D12_VIDEO_ENCODER_OUTPUT_METADATA>(),
-                }),
-                Some(&mut at),
-            )?;
-            let metadata = at
-                .cast::<D3D12_VIDEO_ENCODER_OUTPUT_METADATA>()
-                .read_unaligned();
-            self.resolved_readback.Unmap(0, None);
-            metadata
+    fn collect(&mut self) -> Result<()> {
+        let Some(flight) = self.flights.pop_front() else {
+            return Ok(());
         };
+        self.wait(flight.fence_value)?;
+        let slot = &self.slots[flight.slot];
+        let metadata = read(
+            &slot.resolved,
+            size_of::<D3D12_VIDEO_ENCODER_OUTPUT_METADATA>(),
+            |at| unsafe {
+                at.cast::<D3D12_VIDEO_ENCODER_OUTPUT_METADATA>()
+                    .read_unaligned()
+            },
+        )?;
         ensure!(
             metadata.EncodeErrorFlags == 0,
             "the encoder reported error flags {:#x}",
@@ -983,24 +984,45 @@ impl D3d12H264Encoder {
             written > 0 && written <= self.bitstream_size,
             "the encoder wrote {written} bytes"
         );
-        let mut bytes = Vec::with_capacity(written as usize);
-        unsafe {
-            let mut at = std::ptr::null_mut();
-            self.bitstream_readback.Map(
-                0,
-                Some(&D3D12_RANGE {
-                    Begin: 0,
-                    End: written as usize,
-                }),
-                Some(&mut at),
-            )?;
-            bytes.extend_from_slice(std::slice::from_raw_parts(
-                at.cast::<u8>(),
-                written as usize,
+        let mut stream = Vec::new();
+        if flight.idr {
+            stream.extend(sps(
+                self.config.width,
+                self.config.height,
+                self.level,
+                self.config.colour,
             ));
-            self.bitstream_readback.Unmap(0, None);
+            stream.extend(pps());
         }
-        Ok(bytes)
+        read(&slot.bitstream, written as usize, |at| {
+            stream.extend_from_slice(unsafe { std::slice::from_raw_parts(at, written as usize) });
+        })?;
+        let access = bitstream::convert(Codec::H264, &stream)?;
+        if self.record.is_none() && !access.parameters.is_empty() {
+            self.record = Some(bitstream::config_record(
+                Codec::H264,
+                false,
+                &access.parameters,
+            )?);
+        }
+        self.packets.push_back(Packet {
+            data: access.data,
+            pts: flight.pts,
+            dts: flight.pts,
+            keyframe: access.keyframe,
+        });
+        Ok(())
+    }
+
+    fn collect_finished(&mut self) -> Result<()> {
+        while self
+            .flights
+            .front()
+            .is_some_and(|flight| flight.fence_value <= unsafe { self.fence.GetCompletedValue() })
+        {
+            self.collect()?;
+        }
+        Ok(())
     }
 }
 
@@ -1036,64 +1058,19 @@ fn rate_control(
 
 impl Encoder for D3d12H264Encoder {
     fn submit(&mut self, frame: EncoderFrame, pts: Rational) -> Result<()> {
-        let EncoderFrame::D3d12(frame) = frame;
-        ensure!(
-            frame.pool_is(&self.pool),
-            "the frame comes from another encoder's pool"
-        );
-        ensure!(
-            self.last_pts
-                .is_none_or(|last| i128::from(pts.num) * i128::from(last.den)
-                    > i128::from(last.num) * i128::from(pts.den)),
-            "pts must increase with every frame"
-        );
-        if let Some(ready) = &frame.ready {
-            unsafe { self.video_queue.queue.Wait(&ready.fence, ready.value)? };
-        }
-        let idr = self.in_gop == 0;
-        let slices = self.encode(frame.resource(), idr)?;
-        let mut stream = Vec::new();
-        if idr {
-            stream.extend(sps(
-                self.config.width,
-                self.config.height,
-                self.level,
-                self.config.colour,
-            ));
-            stream.extend(pps());
-        }
-        stream.extend(slices);
-        let access = bitstream::convert(Codec::H264, &stream)?;
-        if self.record.is_none() && !access.parameters.is_empty() {
-            self.record = Some(bitstream::config_record(
-                Codec::H264,
-                false,
-                &access.parameters,
-            )?);
-        }
-        self.packets.push_back(Packet {
-            data: access.data,
-            pts,
-            dts: pts,
-            keyframe: access.keyframe,
-        });
-        self.last_pts = Some(pts);
-        self.in_gop += 1;
-        if idr {
-            self.idr_id = (self.idr_id + 1) % 65536;
-        }
-        if self.in_gop >= self.config.keyframe_interval.max(1) {
-            self.in_gop = 0;
-        }
-        Ok(())
+        self.submit_keyframe(frame, pts, false)
     }
 
     fn drain(&mut self) -> Result<Vec<Packet>> {
+        self.collect_finished()?;
         Ok(self.packets.drain(..).collect())
     }
 
     fn flush(&mut self) -> Result<Vec<Packet>> {
-        self.drain()
+        while !self.flights.is_empty() {
+            self.collect()?;
+        }
+        Ok(self.packets.drain(..).collect())
     }
 
     fn stream_info(&self) -> Result<StreamInfo> {

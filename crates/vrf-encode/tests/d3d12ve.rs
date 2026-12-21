@@ -1,15 +1,17 @@
 #![cfg(windows)]
 
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use vrf_encode::d3d12ve::{D3d12H264Encoder, video_devices};
+use vrf_encode::nvenc::Ready;
 use vrf_encode::{
     Codec, Encoder, EncoderConfig, EncoderFrame, Packet, Quality, Rational, StreamInfo,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_MESSAGE, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device, ID3D12InfoQueue,
-    ID3D12Resource,
+    D3D12_FENCE_FLAG_NONE, D3D12_MESSAGE, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device,
+    ID3D12Fence, ID3D12InfoQueue, ID3D12Resource,
 };
 use windows::core::{IUnknown, Interface};
 
@@ -78,6 +80,25 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
         return 99.0;
     }
     10.0 * (255.0f64 * 255.0 * a.len() as f64 / squares as f64).log10()
+}
+
+fn worst_moving_psnr(file: &std::path::Path, frames: usize) -> f64 {
+    let decoded = decoded_luma(file, WIDTH, HEIGHT);
+    assert_eq!(decoded.len(), frames);
+    let mut worst = f64::MAX;
+    for (index, luma) in decoded.iter().enumerate() {
+        let mut expected = vec![0u8; WIDTH * HEIGHT];
+        let mut chroma = vec![0u8; WIDTH * HEIGHT / 2];
+        moving(index as u32, WIDTH, HEIGHT)(&mut Planes {
+            luma: &mut expected,
+            luma_pitch: WIDTH,
+            chroma: &mut chroma,
+            chroma_pitch: WIDTH,
+            ten_bit: false,
+        });
+        worst = worst.min(psnr(luma, &expected));
+    }
+    worst
 }
 
 fn debug_messages(device: &ID3D12Device) -> String {
@@ -167,26 +188,232 @@ fn predicted_frames_decode_to_the_source_picture() {
         let scratch = Scratch::new("d3d12ve-moving");
         let file = scratch.path("out.mp4");
         write_mp4(&file, packets, &info, frame_rate);
-        let decoded = decoded_luma(&file, WIDTH, HEIGHT);
-        assert_eq!(decoded.len(), FRAMES, "{name}");
-        let mut worst = f64::MAX;
-        for (index, luma) in decoded.iter().enumerate() {
-            let mut expected = vec![0u8; WIDTH * HEIGHT];
-            let mut chroma = vec![0u8; WIDTH * HEIGHT / 2];
-            moving(index as u32, WIDTH, HEIGHT)(&mut Planes {
-                luma: &mut expected,
-                luma_pitch: WIDTH,
-                chroma: &mut chroma,
-                chroma_pitch: WIDTH,
-                ten_bit: false,
-            });
-            worst = worst.min(psnr(luma, &expected));
-        }
+        let worst = worst_moving_psnr(&file, FRAMES);
         println!(
             "{name}: worst luma PSNR {worst:.1} dB, {:.1} kb/frame",
             bytes as f64 / FRAMES as f64 / 125.0
         );
         assert!(worst > 30.0, "{name}: worst PSNR {worst:.1} dB");
+    }
+}
+
+struct Gate(ID3D12Fence);
+
+unsafe impl Send for Gate {}
+
+impl Gate {
+    fn new(device: &ID3D12Device) -> Gate {
+        Gate(unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() })
+    }
+
+    fn opened(&self) -> bool {
+        unsafe { self.0.GetCompletedValue() >= 1 }
+    }
+
+    fn open_after(&self, delay: Duration) -> thread::JoinHandle<()> {
+        let gate = Gate(self.0.clone());
+        thread::spawn(move || {
+            thread::sleep(delay);
+            let gate = gate;
+            unsafe { gate.0.Signal(1).unwrap() };
+        })
+    }
+}
+
+fn submit_gated(
+    encoder: &mut D3d12H264Encoder,
+    uploader: &mut Uploader,
+    gate: &Gate,
+    index: usize,
+) {
+    let mut frame = encoder.pool().acquire();
+    uploader.write(&mut frame, flat(index));
+    uploader.settle();
+    frame.ready = Some(Ready {
+        fence: gate.0.clone(),
+        value: 1,
+    });
+    encoder
+        .submit(
+            EncoderFrame::D3d12(frame),
+            pts_of(index, Rational::new(30000, 1001)),
+        )
+        .unwrap();
+}
+
+fn stream(device: &ID3D12Device, frames: usize, pool: usize) -> (Vec<Packet>, StreamInfo) {
+    let mut config = config(WIDTH as u32, HEIGHT as u32, Quality::High);
+    config.keyframe_interval = 7;
+    let mut encoder = D3d12H264Encoder::new(device, &config, pool).unwrap();
+    let mut uploader = Uploader::new(device, config.width, config.height, encoder.pool().format());
+    let mut packets = Vec::new();
+    for index in 0..frames {
+        let mut frame = encoder.pool().acquire();
+        uploader.write(&mut frame, moving(index as u32, WIDTH, HEIGHT));
+        encoder
+            .submit(EncoderFrame::D3d12(frame), pts_of(index, config.frame_rate))
+            .unwrap();
+        if index % 11 == 10 {
+            packets.extend(encoder.drain().unwrap());
+        }
+    }
+    packets.extend(encoder.flush().unwrap());
+    let info = encoder.finish().unwrap();
+    uploader.settle();
+    assert_eq!(packets.len(), frames);
+    for (index, packet) in packets.iter().enumerate() {
+        assert!(same(packet.pts, pts_of(index, config.frame_rate)));
+    }
+    (packets, info)
+}
+
+#[test]
+fn a_wrapped_ring_keeps_every_frame_on_its_own_reference() {
+    for (name, device) in devices() {
+        let bytes = |packets: &[Packet]| -> Vec<Vec<u8>> {
+            packets.iter().map(|p| p.data.clone()).collect()
+        };
+        let serial = bytes(&stream(&device, 37, 1).0);
+        let repeats = bytes(&stream(&device, 37, 1).0) == serial;
+        for pool in [2, 3, 4, 9] {
+            let (packets, info) = stream(&device, 37, pool);
+            if repeats {
+                assert!(bytes(&packets) == serial, "{name}: pool {pool}");
+            }
+            let scratch = Scratch::new("d3d12ve-ring");
+            let file = scratch.path("out.mp4");
+            write_mp4(&file, packets, &info, Rational::new(30000, 1001));
+            let worst = worst_moving_psnr(&file, 37);
+            assert!(worst > 30.0, "{name}: pool {pool}: {worst:.1} dB");
+        }
+    }
+}
+
+#[test]
+fn flush_returns_the_frames_still_on_the_gpu_in_order() {
+    for (name, device) in devices() {
+        let config = config(WIDTH as u32, HEIGHT as u32, Quality::Balanced);
+        let mut encoder = D3d12H264Encoder::new(&device, &config, 8).unwrap();
+        let mut uploader = Uploader::new(
+            &device,
+            config.width,
+            config.height,
+            encoder.pool().format(),
+        );
+        let gate = Gate::new(&device);
+        let opener = gate.open_after(Duration::from_millis(500));
+        for index in 0..3 {
+            submit_gated(&mut encoder, &mut uploader, &gate, index);
+        }
+        assert!(encoder.drain().unwrap().is_empty(), "{name}");
+        assert!(!gate.opened(), "{name}: submit waited for the GPU");
+        let packets = encoder.flush().unwrap();
+        assert!(gate.opened(), "{name}");
+        opener.join().unwrap();
+        assert_eq!(packets.len(), 3, "{name}");
+        for (index, packet) in packets.iter().enumerate() {
+            assert!(same(packet.pts, pts_of(index, config.frame_rate)), "{name}");
+            assert_eq!(packet.keyframe, index == 0, "{name}");
+        }
+        assert!(encoder.flush().unwrap().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn drop_waits_for_the_frames_still_on_the_gpu() {
+    for (name, device) in devices() {
+        let config = config(WIDTH as u32, HEIGHT as u32, Quality::Balanced);
+        let mut encoder = D3d12H264Encoder::new(&device, &config, 4).unwrap();
+        let mut uploader = Uploader::new(
+            &device,
+            config.width,
+            config.height,
+            encoder.pool().format(),
+        );
+        let pool = encoder.pool().clone();
+        let gate = Gate::new(&device);
+        let opener = gate.open_after(Duration::from_millis(500));
+        for index in 0..3 {
+            submit_gated(&mut encoder, &mut uploader, &gate, index);
+        }
+        assert!(!gate.opened(), "{name}: submit waited for the GPU");
+        drop(encoder);
+        assert!(gate.opened(), "{name}: drop returned with frames pending");
+        opener.join().unwrap();
+        let free: Vec<_> = (0..4).filter_map(|_| pool.try_acquire()).collect();
+        assert_eq!(free.len(), 4, "{name}");
+        unsafe { device.GetDeviceRemovedReason() }.unwrap();
+    }
+}
+
+#[test]
+fn keyframes_fall_on_the_interval_while_frames_are_in_flight() {
+    for (name, device) in devices() {
+        for gop in [1, 2, 5] {
+            let frame_rate = Rational::new(30000, 1001);
+            let mut config = config(WIDTH as u32, HEIGHT as u32, Quality::Balanced);
+            config.keyframe_interval = gop;
+            let (packets, info) =
+                encode(&device, config, 23, |index| Box::new(flat(index))).unwrap();
+            for (index, packet) in packets.iter().enumerate() {
+                assert_eq!(
+                    packet.keyframe,
+                    index % gop as usize == 0,
+                    "{name}: gop {gop} frame {index}"
+                );
+            }
+            let scratch = Scratch::new("d3d12ve-gop");
+            let file = scratch.path("out.mp4");
+            write_mp4(&file, packets, &info, frame_rate);
+            assert_eq!(
+                decoded_indexes(&file, false),
+                (0..23).collect::<Vec<_>>(),
+                "{name}: gop {gop}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_forced_keyframe_restarts_the_group_of_pictures() {
+    for (name, device) in devices() {
+        let frame_rate = Rational::new(30000, 1001);
+        let mut config = config(WIDTH as u32, HEIGHT as u32, Quality::Balanced);
+        config.keyframe_interval = 10;
+        let mut encoder = D3d12H264Encoder::new(&device, &config, 4).unwrap();
+        let mut uploader = Uploader::new(
+            &device,
+            config.width,
+            config.height,
+            encoder.pool().format(),
+        );
+        let mut packets = Vec::new();
+        for index in 0..29 {
+            let mut frame = encoder.pool().acquire();
+            uploader.write(&mut frame, flat(index));
+            encoder
+                .submit_keyframe(
+                    EncoderFrame::D3d12(frame),
+                    pts_of(index, frame_rate),
+                    [4, 5, 17].contains(&index),
+                )
+                .unwrap();
+        }
+        packets.extend(encoder.flush().unwrap());
+        let info = encoder.finish().unwrap();
+        uploader.settle();
+        let keyframes: Vec<usize> = (0..packets.len())
+            .filter(|i| packets[*i].keyframe)
+            .collect();
+        assert_eq!(keyframes, [0, 4, 5, 15, 17, 27], "{name}");
+        let scratch = Scratch::new("d3d12ve-forced");
+        let file = scratch.path("out.mp4");
+        write_mp4(&file, packets, &info, frame_rate);
+        assert_eq!(
+            decoded_indexes(&file, false),
+            (0..29).collect::<Vec<_>>(),
+            "{name}"
+        );
     }
 }
 
