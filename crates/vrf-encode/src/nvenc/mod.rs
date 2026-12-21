@@ -554,6 +554,8 @@ pub struct NvencEncoder {
     packets: Receiver<Packet>,
     collector: Option<JoinHandle<()>>,
     input: Box<nv::NV_ENC_INPUT_RESOURCE_D3D12>,
+    init: nv::NV_ENC_INITIALIZE_PARAMS,
+    settings: Box<nv::NV_ENC_CONFIG>,
     submitted: u64,
     last_pts: Option<Rational>,
     ended: bool,
@@ -620,7 +622,7 @@ impl NvencEncoder {
             options.b_frames
         );
 
-        let mut cfg = configure(&session, &config, &options)?;
+        let mut settings = Box::new(configure(&session, &config, &options)?);
         let mut init: nv::NV_ENC_INITIALIZE_PARAMS = unsafe { zeroed() };
         init.version = version::NV_ENC_INITIALIZE_PARAMS_VER;
         init.encodeGUID = id;
@@ -633,7 +635,7 @@ impl NvencEncoder {
         init.frameRateDen = config.frame_rate.den as u32;
         init.enableEncodeAsync = 0;
         init.enablePTD = 1;
-        init.encodeConfig = &mut cfg;
+        init.encodeConfig = &mut *settings;
         init.maxEncodeWidth = config.width;
         init.maxEncodeHeight = config.height;
         init.tuningInfo = options.tuning.info();
@@ -765,6 +767,8 @@ impl NvencEncoder {
             packets,
             collector: Some(collector),
             input,
+            init,
+            settings,
             submitted: 0,
             last_pts: None,
             ended: false,
@@ -794,6 +798,25 @@ impl NvencEncoder {
 }
 
 impl NvencEncoder {
+    /// Forgets the frames submitted so far: the next one is an IDR frame, and rate control starts
+    /// over, so what follows is encoded as it would be in a new session.
+    pub fn restart(&mut self) -> Result<()> {
+        let mut params: nv::NV_ENC_RECONFIGURE_PARAMS = unsafe { zeroed() };
+        params.version = version::NV_ENC_RECONFIGURE_PARAMS_VER;
+        self.init.encodeConfig = &mut *self.settings;
+        params.reInitEncodeParams = self.init;
+        params.set_resetEncoder(1);
+        params.set_forceIDR(1);
+        let session = &self.shared.session;
+        let _guard = session.guard();
+        session.check(
+            unsafe {
+                (session.functions.nvEncReconfigureEncoder.unwrap())(session.handle, &mut params)
+            },
+            "restarting the encoder",
+        )
+    }
+
     /// Submits a frame, as an IDR frame if `keyframe` is set.
     pub fn submit_keyframe(
         &mut self,

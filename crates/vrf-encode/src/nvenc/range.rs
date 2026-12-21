@@ -10,6 +10,9 @@ use crate::{Encoder, EncoderFrame, Packet, Rational, StreamInfo};
 pub trait PooledEncoder: Encoder {
     fn pool(&self) -> &InputPool;
 
+    /// Drops what the encoder carries over from earlier frames. The next frame starts a range.
+    fn restart(&mut self) -> Result<()>;
+
     /// Submits a frame, as an IDR frame if `keyframe` is set.
     fn submit_keyframe(&mut self, frame: EncoderFrame, pts: Rational, keyframe: bool)
     -> Result<()>;
@@ -18,6 +21,10 @@ pub trait PooledEncoder: Encoder {
 impl PooledEncoder for NvencEncoder {
     fn pool(&self) -> &InputPool {
         NvencEncoder::pool(self)
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        NvencEncoder::restart(self)
     }
 
     fn submit_keyframe(
@@ -33,6 +40,10 @@ impl PooledEncoder for NvencEncoder {
 impl PooledEncoder for D3d12H264Encoder {
     fn pool(&self) -> &InputPool {
         D3d12H264Encoder::pool(self)
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        Ok(())
     }
 
     fn submit_keyframe(
@@ -55,8 +66,8 @@ struct Lane<E> {
 /// One encoder session for each view of a render cut into fixed ranges. The ranges arrive
 /// interleaved, each in its own order, and every frame goes to the session whose pool it was
 /// written into. A range starts with an IDR frame, so it decodes alone and the sessions' packets
-/// make one ordinary stream, which leaves in presentation order. Where the IDR frames are does
-/// not depend on which session encoded a range.
+/// make one ordinary stream, which leaves in presentation order. The encoder also starts over at
+/// a range, so its packets do not depend on what the session encoded before.
 pub struct RangeSessions<E> {
     lanes: Vec<Lane<E>>,
     range_frames: u64,
@@ -139,6 +150,9 @@ impl<E: PooledEncoder> Encoder for RangeSessions<E> {
             "frame {index} is out of order in its range; the session expected {:?}",
             lane.next
         );
+        if starts && lane.submitted > 0 {
+            lane.encoder.restart()?;
+        }
         lane.encoder.submit_keyframe(frame, time, starts)?;
         lane.waiting.push_back(index);
         lane.submitted += 1;

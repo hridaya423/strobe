@@ -272,6 +272,16 @@ fn a_repeated_frame_at_a_chunk_boundary_stays_in_its_own_session() {
     check_sessions(2, 10, &[20, 30, 31], "nv-two-sessions-repeat");
 }
 
+fn scrolling_noise(planes: &mut Planes, index: u32) {
+    for (y, line) in planes.luma.chunks_mut(planes.luma_pitch).enumerate() {
+        for (x, value) in line.iter_mut().enumerate() {
+            let (x, y) = (x as u32 + 5 * index, y as u32 + 3 * index);
+            *value = 40 + (hash(x / 8, y / 8, 1) % 120) as u8 + (hash(x, y, 2) % 24) as u8;
+        }
+    }
+    planes.chroma.fill(128);
+}
+
 #[test]
 fn ranges_that_arrive_interleaved_write_one_stream_in_order() {
     let _engine = engine();
@@ -279,7 +289,7 @@ fn ranges_that_arrive_interleaved_write_one_stream_in_order() {
     let frame_rate = Rational::new(30, 1);
     let config = config(Codec::H264, frame_rate);
     let device = nvidia_device().unwrap();
-    let render = |views: Vec<Vec<u64>>| {
+    let render = |views: Vec<Vec<u64>>, textured: bool| {
         let encoders = views
             .iter()
             .map(|_| NvencEncoder::with_pool_size(&device, config.clone(), options(0), 6).unwrap())
@@ -302,7 +312,13 @@ fn ranges_that_arrive_interleaved_write_one_stream_in_order() {
                 for index in view.by_ref().take(3) {
                     idle = false;
                     let mut frame = pool.acquire();
-                    uploader.write(&mut frame, flat(index as usize));
+                    uploader.write(&mut frame, |planes| {
+                        if textured {
+                            scrolling_noise(planes, index as u32);
+                        } else {
+                            flat(index as usize)(planes);
+                        }
+                    });
                     encoder
                         .submit(
                             EncoderFrame::D3d12(frame),
@@ -319,16 +335,19 @@ fn ranges_that_arrive_interleaved_write_one_stream_in_order() {
         packets.extend(encoder.flush().unwrap());
         (packets, encoder.finish().unwrap())
     };
-    let (alone, _) = render(vec![vec![0, 1, 2, 3]]);
-    let (together, info) = render(vec![vec![3, 1], vec![0], vec![2]]);
+    let alone = render(vec![vec![0, 1, 2, 3]], true).0;
+    let together = render(vec![vec![3, 1], vec![0], vec![2]], true).0;
+    for (index, (packet, one)) in together.iter().zip(&alone).enumerate() {
+        assert!(packet.data == one.data, "textured frame {index}");
+    }
+    let (alone, _) = render(vec![vec![0, 1, 2, 3]], false);
+    let (together, info) = render(vec![vec![3, 1], vec![0], vec![2]], false);
     assert_eq!(together.len(), frames as usize);
     for (index, (packet, one)) in together.iter().zip(&alone).enumerate() {
         assert!(same(packet.pts, pts_of(index, frame_rate)), "frame {index}");
         assert_eq!(packet.keyframe, (index as u64).is_multiple_of(range));
         assert_eq!(packet.keyframe, one.keyframe, "frame {index}");
-        if !packet.keyframe {
-            assert_eq!(packet.data, one.data, "frame {index}");
-        }
+        assert!(packet.data == one.data, "frame {index}");
     }
     let scratch = Scratch::new("nv-ranges");
     let file = scratch.path("out.mp4");
