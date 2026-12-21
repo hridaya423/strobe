@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join, normalize } from 'node:path';
+import { dirname, extname, join, posix } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { inflateSync } from 'node:zlib';
@@ -65,7 +65,7 @@ export async function serve(roots, extra = {}) {
       res.end(extra[path]);
       return;
     }
-    const rel = normalize(path === '/' ? '/index.html' : path);
+    const rel = posix.normalize(path === '/' ? '/index.html' : path);
     const file = list.map((root) => join(root, rel)).find((f) => existsSync(f) && statSync(f).isFile());
     if (!file) {
       res.writeHead(404).end();
