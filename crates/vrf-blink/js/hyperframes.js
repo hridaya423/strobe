@@ -453,6 +453,31 @@
     }
   };
 
+  const warmed = new Map();
+
+  const warm = (src, crossOrigin) => {
+    if (warmed.has(src)) return;
+    const image = new Image();
+    if (crossOrigin) image.crossOrigin = crossOrigin;
+    image.src = src;
+    const entry = { image, decoded: false };
+    image.decode().then(
+      () => {
+        entry.decoded = true;
+      },
+      () => warmed.delete(src),
+    );
+    warmed.set(src, entry);
+  };
+
+  const shownDecoded = (img, src) => Boolean(warmed.get(src)?.decoded) && img.complete && img.currentSrc === new URL(src, document.baseURI).href;
+
+  const warmAhead = (entries) => {
+    const wanted = new Set(entries.flatMap((entry) => (entry.src === undefined ? [] : [entry.src, ...(entry.ahead ?? [])])));
+    for (const src of warmed.keys()) if (!wanted.has(src)) warmed.delete(src);
+    for (const entry of entries) for (const src of entry.ahead ?? []) warm(src, entry.crossOrigin);
+  };
+
   const injectVideoFrames = async (entries) => {
     const active = new Set(entries.map((entry) => entry.id));
     const decodes = [];
@@ -520,15 +545,18 @@
         if (entry.crossOrigin) img.crossOrigin = entry.crossOrigin;
         else img.removeAttribute('crossorigin');
         img.src = entry.src;
-        decodes.push(
-          img.decode().catch((error) => {
-            throw new Error(`Video frame for "${entry.id}" failed to load (${entry.src}): ${error instanceof Error ? error.message : String(error)}`);
-          }),
-        );
+        if (!shownDecoded(img, entry.src)) {
+          decodes.push(
+            img.decode().catch((error) => {
+              throw new Error(`Video frame for "${entry.id}" failed to load (${entry.src}): ${error instanceof Error ? error.message : String(error)}`);
+            }),
+          );
+        }
       }
       img.style.opacity = String(Number.isNaN(opacity) ? 1 : opacity);
       published.push(img);
     }
+    warmAhead(entries);
     for (const { img, surface: pending } of natives) {
       const surface = await pending;
       surface.image.className = img.className;

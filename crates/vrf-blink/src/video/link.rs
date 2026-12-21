@@ -140,11 +140,80 @@ struct Jpeg {
 }
 
 struct Window {
+    wanted: bool,
     from: usize,
     stride: usize,
     pushed: BTreeSet<usize>,
+    sent: BTreeSet<usize>,
     requested: BTreeSet<usize>,
+    encoding: Option<usize>,
     closed: bool,
+}
+
+fn kept(index: usize, k: usize) -> bool {
+    index + KEEP_BEHIND >= k && index <= k + KEEP_AHEAD
+}
+
+impl Window {
+    fn new() -> Window {
+        Window {
+            wanted: false,
+            from: 0,
+            stride: 1,
+            pushed: BTreeSet::new(),
+            sent: BTreeSet::new(),
+            requested: BTreeSet::new(),
+            encoding: None,
+            closed: false,
+        }
+    }
+
+    fn pick(&mut self, count: usize) -> Option<usize> {
+        if !self.wanted {
+            return None;
+        }
+        let ahead = (0..=LOOK_AHEAD)
+            .map(|step| self.from + step * self.stride)
+            .take_while(|index| *index < count);
+        let index = self
+            .requested
+            .iter()
+            .copied()
+            .chain(ahead)
+            .find(|index| !self.pushed.contains(index))?;
+        self.pushed.insert(index);
+        self.encoding = Some(index);
+        Some(index)
+    }
+
+    /// A miss for a frame that is being encoded, or whose push the page has yet to receive, is
+    /// answered by that push and does not encode the frame again.
+    fn want(&mut self, k: usize, stride: usize, hit: bool) {
+        self.wanted = true;
+        self.from = k;
+        self.stride = stride;
+        if !hit && !self.sent.contains(&k) {
+            self.requested.insert(k);
+            if self.encoding != Some(k) {
+                self.pushed.remove(&k);
+            }
+        }
+        self.pushed.retain(|index| kept(*index, k));
+        self.sent.retain(|index| kept(*index, k));
+    }
+
+    fn encoded(&mut self, index: usize) {
+        self.encoding = None;
+        self.requested.remove(&index);
+        if kept(index, self.from) {
+            self.sent.insert(index);
+        }
+    }
+
+    fn left_the_window(&mut self, index: usize) {
+        self.encoding = None;
+        self.pushed.remove(&index);
+    }
 }
 
 /// Keeps a clip's next frames encoded as HyperFrames' JPEGs and pushed, on a thread of its own,
@@ -286,13 +355,7 @@ fn produce(
     jpeg: Jpeg,
 ) -> Arc<Producer> {
     let producer = Arc::new(Producer {
-        window: Mutex::new(Window {
-            from: 0,
-            stride: 1,
-            pushed: BTreeSet::new(),
-            requested: BTreeSet::new(),
-            closed: false,
-        }),
+        window: Mutex::new(Window::new()),
         changed: Condvar::new(),
     });
     let shared = producer.clone();
@@ -306,17 +369,7 @@ fn produce(
                     if window.closed {
                         return;
                     }
-                    let ahead = (0..=LOOK_AHEAD)
-                        .map(|step| window.from + step * window.stride)
-                        .take_while(|index| *index < count);
-                    let next = window
-                        .requested
-                        .iter()
-                        .copied()
-                        .chain(ahead)
-                        .find(|index| !window.pushed.contains(index));
-                    if let Some(index) = next {
-                        window.pushed.insert(index);
+                    if let Some(index) = window.pick(count) {
                         break index;
                     }
                     window = shared.changed.wait(window).unwrap();
@@ -327,11 +380,12 @@ fn produce(
                     frame.write_nv12(&mut nv12);
                     let file =
                         super::jpeg::encode(&nv12, clip.width, clip.height, jpeg.bt709, jpeg.full);
-                    shared.window.lock().unwrap().requested.remove(&index);
-                    pusher.jpeg(id, index, &file)
+                    let pushed = pusher.jpeg(id, index, &file);
+                    shared.window.lock().unwrap().encoded(index);
+                    pushed
                 }
                 Ok(None) => {
-                    shared.window.lock().unwrap().pushed.remove(&index);
+                    shared.window.lock().unwrap().left_the_window(index);
                     Ok(())
                 }
                 Err(error) => {
@@ -359,15 +413,7 @@ fn want(pusher: &Pusher, id: u32, playing: &mut Playing, k: usize, hit: bool) ->
     playing.last = Some(k);
     if let Some(producer) = &playing.producer {
         let mut window = producer.window.lock().unwrap();
-        window.from = k;
-        window.stride = stride;
-        if !hit {
-            window.pushed.remove(&k);
-            window.requested.insert(k);
-        }
-        window
-            .pushed
-            .retain(|index| *index + KEEP_BEHIND >= k && *index <= k + KEEP_AHEAD);
+        window.want(k, stride, hit);
         let low = window.requested.first().map_or(k, |first| (*first).min(k));
         playing.stream.want(low, k - low + LOOK_AHEAD * stride);
         producer.changed.notify_all();
@@ -395,8 +441,71 @@ fn want(pusher: &Pusher, id: u32, playing: &mut Playing, k: usize, hit: bool) ->
             }
         }
     }
-    playing
-        .pushed
-        .retain(|index| *index + KEEP_BEHIND >= k && *index <= k + KEEP_AHEAD);
+    playing.pushed.retain(|index| kept(*index, k));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_encoded_before_the_page_wants_a_frame() {
+        let mut window = Window::new();
+        assert_eq!(window.pick(100), None);
+        window.want(40, 1, false);
+        assert_eq!(window.pick(100), Some(40));
+    }
+
+    #[test]
+    fn a_miss_for_the_frame_being_encoded_does_not_encode_it_again() {
+        let mut window = Window::new();
+        window.want(5, 1, true);
+        assert_eq!(window.pick(100), Some(5));
+        window.want(5, 1, false);
+        window.encoded(5);
+        assert_eq!(window.pick(100), Some(6));
+    }
+
+    #[test]
+    fn a_miss_for_a_frame_in_flight_does_not_encode_it_again() {
+        let mut window = Window::new();
+        window.want(5, 1, true);
+        assert_eq!(window.pick(100), Some(5));
+        window.encoded(5);
+        window.want(5, 1, false);
+        assert_eq!(window.pick(100), Some(6));
+    }
+
+    #[test]
+    fn a_miss_for_a_frame_the_page_dropped_encodes_it_again() {
+        let mut window = Window::new();
+        window.want(5, 1, true);
+        assert_eq!(window.pick(100), Some(5));
+        window.encoded(5);
+        window.want(40, 1, true);
+        window.want(5, 1, false);
+        assert_eq!(window.pick(100), Some(5));
+    }
+
+    #[test]
+    fn a_frame_encoded_after_the_window_moved_on_is_not_taken_as_held() {
+        let mut window = Window::new();
+        window.want(5, 1, true);
+        assert_eq!(window.pick(100), Some(5));
+        window.want(40, 1, true);
+        window.encoded(5);
+        window.want(5, 1, false);
+        assert_eq!(window.pick(100), Some(5));
+    }
+
+    #[test]
+    fn a_missed_frame_that_left_the_window_while_decoding_is_encoded_later() {
+        let mut window = Window::new();
+        window.want(5, 1, true);
+        assert_eq!(window.pick(100), Some(5));
+        window.want(5, 1, false);
+        window.left_the_window(5);
+        assert_eq!(window.pick(100), Some(5));
+    }
 }
