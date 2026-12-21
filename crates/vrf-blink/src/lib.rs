@@ -13,6 +13,7 @@ mod mac;
 mod pipeline_mac;
 #[cfg(windows)]
 mod pipeline_win;
+mod process;
 mod scheme;
 pub mod skip;
 pub mod video;
@@ -21,7 +22,9 @@ mod view;
 mod win;
 
 pub(crate) use app::webgl_settled;
-pub use app::{OnUi, Ui, cpu_raster, run, set_cpu_raster, set_software_webgl, software_webgl};
+pub use app::{
+    OnUi, Ui, cpu_raster, run, run_and_exit, set_cpu_raster, set_software_webgl, software_webgl,
+};
 pub use scheme::{Mode, Project};
 pub use view::{Paint, View};
 

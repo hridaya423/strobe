@@ -721,11 +721,14 @@ impl Renderer {
         command_start: SystemTime,
         progress: &mut (dyn FnMut(u64, u64) -> Result<()> + Send),
     ) -> Result<hyperframes::Report> {
-        let warm = match self.warm.as_mut() {
-            Some(warm) => warm,
-            None => self.warm.insert(Warm::new()?),
+        let gpu_task = self.warm.is_none().then(|| thread::spawn(Warm::new));
+        let warm = || match gpu_task {
+            Some(task) => Ok(self
+                .warm
+                .insert(task.join().map_err(|_| anyhow!("GPU setup panicked"))??)),
+            None => self.warm.as_mut().context("the GPU state is missing"),
         };
-        hyperframes::render(ui, job, warm, command_start, progress)
+        hyperframes::render_warming(ui, job, warm, command_start, progress)
     }
 
     /// Opens the spare view for the project rendered last, so the next render of it starts on a

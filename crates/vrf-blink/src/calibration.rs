@@ -39,21 +39,50 @@ pub fn cache_path() -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn sysctl(name: &str) -> String {
-    std::process::Command::new("sysctl")
-        .args(["-n", name])
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        .unwrap_or_default()
+fn sysctl(name: &std::ffi::CStr) -> Vec<u8> {
+    let mut value = vec![0u8; 256];
+    let mut size = value.len();
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    value.truncate(if status == 0 { size } else { 0 });
+    value
+}
+
+#[cfg(not(windows))]
+fn text(name: &std::ffi::CStr) -> String {
+    String::from_utf8_lossy(&sysctl(name))
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned()
+}
+
+#[cfg(not(windows))]
+fn number(name: &std::ffi::CStr) -> String {
+    let value = sysctl(name);
+    let mut bytes = [0u8; 8];
+    let width = value.len().min(bytes.len());
+    bytes[..width].copy_from_slice(&value[..width]);
+    if width == 0 {
+        String::new()
+    } else {
+        u64::from_le_bytes(bytes).to_string()
+    }
 }
 
 #[cfg(not(windows))]
 fn machine() -> String {
     format!(
         "{} {} cores {} bytes",
-        sysctl("machdep.cpu.brand_string"),
-        sysctl("hw.ncpu"),
-        sysctl("hw.memsize")
+        text(c"machdep.cpu.brand_string"),
+        number(c"hw.ncpu"),
+        number(c"hw.memsize")
     )
 }
 
@@ -229,11 +258,28 @@ pub fn calibrated(ui: &Ui, cache: &Path) -> Result<Calibration> {
     Ok(measured)
 }
 
+fn default_views(cores: usize) -> usize {
+    match cores {
+        32.. => 8,
+        8.. => 4,
+        4.. => 2,
+        _ => 1,
+    }
+}
+
+fn unmeasured() -> usize {
+    default_views(thread::available_parallelism().map_or(1, |cores| cores.get()))
+}
+
+fn wants_measurement() -> bool {
+    std::env::var_os("VRF_CALIBRATE").is_some()
+}
+
 fn plan_from(
     views: Option<usize>,
     run: Option<u64>,
     lead_in: u64,
-    calibration: impl FnOnce() -> Result<Option<Calibration>>,
+    calibration: impl FnOnce() -> Result<Option<usize>>,
 ) -> Result<Option<Plan>> {
     ensure!(
         views != Some(0) && run != Some(0),
@@ -242,10 +288,10 @@ fn plan_from(
     let views = match views {
         Some(views) => views,
         None => {
-            let Some(calibration) = calibration()? else {
+            let Some(views) = calibration()? else {
                 return Ok(None);
             };
-            calibration.views
+            views
         }
     };
     let run = run.unwrap_or_else(|| Plan::auto_run(lead_in));
@@ -255,18 +301,29 @@ fn plan_from(
     }))
 }
 
-/// The plan for a render: the flags' values where given, and the calibration's view count where
-/// not. Nothing is measured when the view count is given.
+/// The plan for a render: the flags' values where given. Where no view count is given, the
+/// stored measurement's, or without one a default for the machine's cores; with `VRF_CALIBRATE`
+/// set, the machine is measured then and the result stored.
 pub fn plan(ui: &Ui, views: Option<usize>, run: Option<u64>, lead_in: u64) -> Result<Plan> {
     plan_from(views, run, lead_in, || {
-        calibrated(ui, &cache_path()).map(Some)
+        let cache = cache_path();
+        Ok(Some(if wants_measurement() {
+            calibrated(ui, &cache)?.views
+        } else {
+            stored(&cache).map_or_else(unmeasured, |found| found.views)
+        }))
     })?
     .context("no calibration")
 }
 
 /// Like [`plan`], but `None` where it would have to measure, which needs a running CEF.
 pub fn cached_plan(views: Option<usize>, run: Option<u64>, lead_in: u64) -> Result<Option<Plan>> {
-    plan_from(views, run, lead_in, || Ok(stored(&cache_path())))
+    plan_from(views, run, lead_in, || {
+        Ok(match stored(&cache_path()) {
+            Some(found) => Some(found.views),
+            None => (!wants_measurement()).then(unmeasured),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -355,6 +412,30 @@ mod tests {
     fn a_clear_gain_wins_without_the_cores() {
         let gain = map([100.0, 190.0, 360.0, 800.0]);
         assert_eq!(choose(&gain, 8), 8);
+    }
+
+    #[test]
+    fn an_unmeasured_machine_takes_what_measuring_picked_on_the_measured_ones() {
+        assert_eq!(default_views(10), 4);
+        assert_eq!(default_views(32), 8);
+        assert_eq!(default_views(24), 4);
+        assert_eq!(default_views(4), 2);
+        assert_eq!(default_views(2), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_machine_is_named_as_sysctl_names_it() {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string", "hw.ncpu", "hw.memsize"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            machine(),
+            format!("{} {} cores {} bytes", lines[0], lines[1], lines[2])
+        );
     }
 
     #[test]

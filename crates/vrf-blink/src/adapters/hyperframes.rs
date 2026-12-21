@@ -507,6 +507,18 @@ pub fn render(
     command_start: SystemTime,
     progress: &mut (dyn FnMut(u64, u64) -> Result<()> + Send),
 ) -> Result<Report> {
+    render_warming(ui, job, || Ok(warm), command_start, progress)
+}
+
+/// [`render`] with GPU state that may still be starting: `warm` is called once the project is
+/// prepared and probed, so creating the state overlaps both.
+pub(crate) fn render_warming<'w>(
+    ui: &Ui,
+    job: &RenderJob,
+    warm: impl FnOnce() -> Result<&'w mut Warm>,
+    command_start: SystemTime,
+    progress: &mut (dyn FnMut(u64, u64) -> Result<()> + Send),
+) -> Result<Report> {
     let RenderJob {
         options,
         frames,
@@ -592,6 +604,7 @@ pub fn render(
             }))
         })
         .transpose()?;
+    let warm = warm()?;
     let render_started = Instant::now();
     let plan = options
         .plan
