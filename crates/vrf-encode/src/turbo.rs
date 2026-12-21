@@ -119,6 +119,19 @@ impl LaneEncoder {
         }
     }
 
+    /// The packets of the chunk that just ended. libx264 holds dozens of frames until more come,
+    /// and the next chunk may go to another lane. VideoToolbox holds only a few.
+    fn release(&mut self) -> Result<Vec<Packet>> {
+        match self {
+            LaneEncoder::VideoToolbox(_) => Ok(Vec::new()),
+            LaneEncoder::X264(e) => {
+                let packets = e.flush()?;
+                e.restart()?;
+                Ok(packets)
+            }
+        }
+    }
+
     fn stream_info(&self) -> Result<StreamInfo> {
         match self {
             LaneEncoder::VideoToolbox(e) => e.stream_info(),
@@ -132,6 +145,7 @@ enum Job {
         buffer: PoolBuffer,
         pts: Rational,
         keyframe: bool,
+        ends_chunk: bool,
     },
     Flush(Sender<()>),
 }
@@ -273,12 +287,14 @@ fn run_lane(
         };
     let fail = |error: anyhow::Error| shared.fail(format!("{error:#}"));
     let _guard = LaneGuard(&shared);
-    for job in jobs {
+    let mut next = None;
+    while let Some(job) = next.take().or_else(|| jobs.recv().ok()) {
         match job {
             Job::Frame {
                 buffer,
                 pts,
                 keyframe,
+                ends_chunk,
             } => {
                 let pts = renumber
                     .as_mut()
@@ -289,6 +305,15 @@ fn run_lane(
                 match result {
                     Ok(packets) => output(&encoder, &mut renumber, packets),
                     Err(error) => fail(error),
+                }
+                if ends_chunk {
+                    next = jobs.try_recv().ok();
+                    if next.is_none() {
+                        match encoder.release() {
+                            Ok(packets) => output(&encoder, &mut renumber, packets),
+                            Err(error) => fail(error),
+                        }
+                    }
                 }
             }
             Job::Flush(done) => {
@@ -800,7 +825,9 @@ impl Encoder for TurboEncoder {
                 lane
             }
         };
-        if !self.ends_run(index) {
+        let ends_run = self.ends_run(index);
+        let ends_chunk = ends_run || self.starts_chunk(index + 1);
+        if !ends_run {
             self.open.push(Open {
                 next: index + 1,
                 lane: current,
@@ -817,6 +844,7 @@ impl Encoder for TurboEncoder {
                 buffer,
                 pts,
                 keyframe,
+                ends_chunk,
             })
             .map_err(|_| anyhow::anyhow!("a lane stopped: {:?}", self.shared.error.get()))
     }

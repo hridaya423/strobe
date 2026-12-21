@@ -494,3 +494,40 @@ fn a_run_must_arrive_in_its_own_order() {
     let error = submit(3).unwrap_err().to_string();
     assert!(error.contains("frame 3 is out of order"), "{error}");
 }
+
+#[test]
+fn the_cpu_lane_returns_a_chunk_without_waiting_for_the_next() {
+    let _engine = engine();
+    let run = 20;
+    let mut options = runs(3 * run, run, 3);
+    options.cpu_lane = true;
+    options.vt_headroom = 0;
+    let mut encoder = TurboEncoder::with_options(config(Codec::H264), options).unwrap();
+    for index in (0..run).flat_map(|at| [run + at, 2 * run + at, at]) {
+        let buffer = encoder.pool().acquire().unwrap();
+        fill(&buffer, index);
+        encoder
+            .submit(EncoderFrame::PixelBuffer(buffer), time(index))
+            .unwrap();
+    }
+    let given: u64 = encoder
+        .lane_stats()
+        .iter()
+        .filter(|lane| lane.kind == LaneKind::X264)
+        .map(|lane| lane.frames)
+        .sum();
+    assert_eq!(given, run as u64);
+    let started = std::time::Instant::now();
+    let mut packets = Vec::new();
+    while packets.len() < run {
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "only {} packets came back",
+            packets.len()
+        );
+        packets.extend(encoder.drain().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    packets.extend(encoder.flush().unwrap());
+    assert_in_order(&packets, 3 * run);
+}
