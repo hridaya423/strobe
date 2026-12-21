@@ -45,6 +45,7 @@ pub const WORKERS: u64 = 8;
 const AUDIO_BIT_RATE: u32 = 192_000;
 
 const FRAMES_URL: &str = "/__hyperframes_video_frames/";
+const DECODE_AHEAD: u64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Options {
@@ -256,21 +257,43 @@ pub struct VideoFrames {
 impl VideoFrames {
     /// The videos to show at output frame `frame`, as the `videos` option of `__vrf.hf.seek`.
     /// `None` leaves video elements alone; a composition with videos always gets a list, empty
-    /// when none is on screen.
+    /// when none is on screen. Each extracted frame also lists in `ahead` the files the video
+    /// shows in the next frames, for the page to decode before it needs them.
     pub fn at(&self, frame: u64) -> Option<Value> {
         self.enabled.then(|| {
             self.table.get(frame as usize).map_or(json!([]), |entries| {
                 entries
                     .iter()
                     .map(|(id, shown)| match shown {
-                        Value::String(path) => {
-                            json!({ "id": id, "src": format!("{FRAMES_URL}{path}") })
-                        }
+                        Value::String(path) => json!({
+                            "id": id,
+                            "src": format!("{FRAMES_URL}{path}"),
+                            "ahead": self.ahead(frame, id, path),
+                        }),
                         slot => json!({ "id": id, "slot": slot }),
                     })
                     .collect()
             })
         })
+    }
+
+    fn ahead(&self, frame: u64, id: &str, shown: &str) -> Vec<String> {
+        let mut files: Vec<&str> = (frame + 1..=frame + DECODE_AHEAD)
+            .filter_map(|next| {
+                let (_, file) = self
+                    .table
+                    .get(next as usize)?
+                    .iter()
+                    .find(|(other, _)| other == id)?;
+                file.as_str()
+            })
+            .filter(|file| *file != shown)
+            .collect();
+        files.dedup();
+        files
+            .into_iter()
+            .map(|file| format!("{FRAMES_URL}{file}"))
+            .collect()
     }
 }
 
@@ -672,6 +695,20 @@ pub fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_names_the_files_the_video_shows_next() {
+        let shown = |file: &str| vec![("v".to_owned(), json!(file))];
+        let video = VideoFrames {
+            table: vec![shown("a"), shown("a"), shown("b"), shown("c")],
+            enabled: true,
+        };
+        let ahead = |frame| video.at(frame).unwrap()[0]["ahead"].clone();
+        let url = |file: &str| format!("{FRAMES_URL}{file}");
+        assert_eq!(ahead(0), json!([url("b")]));
+        assert_eq!(ahead(1), json!([url("b"), url("c")]));
+        assert_eq!(ahead(3), json!([]));
+    }
 
     #[test]
     fn an_audio_source_must_stay_inside_the_project() -> Result<()> {
