@@ -9,8 +9,9 @@ use vrf_encode::{
 };
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_MESSAGE, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device, ID3D12InfoQueue,
+    ID3D12Resource,
 };
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 
 #[allow(dead_code)]
 mod video_support;
@@ -186,6 +187,38 @@ fn predicted_frames_decode_to_the_source_picture() {
             bytes as f64 / FRAMES as f64 / 125.0
         );
         assert!(worst > 30.0, "{name}: worst PSNR {worst:.1} dB");
+    }
+}
+
+fn references(resource: &ID3D12Resource) -> u32 {
+    let unknown: IUnknown = resource.cast().unwrap();
+    unsafe {
+        (unknown.vtable().AddRef)(unknown.as_raw());
+        (unknown.vtable().Release)(unknown.as_raw()) - 1
+    }
+}
+
+#[test]
+fn an_encoder_releases_its_input_textures() {
+    for (name, device) in devices() {
+        let config = config(WIDTH as u32, HEIGHT as u32, Quality::Balanced);
+        let encoder = D3d12H264Encoder::new(&device, &config, 2).unwrap();
+        let textures: Vec<ID3D12Resource> = {
+            let frames = [encoder.pool().acquire(), encoder.pool().acquire()];
+            frames.iter().map(|f| f.resource().clone()).collect()
+        };
+        let mut encoder = encoder;
+        for index in 0..10 {
+            let frame = encoder.pool().acquire();
+            encoder
+                .submit(EncoderFrame::D3d12(frame), pts_of(index, config.frame_rate))
+                .unwrap();
+        }
+        encoder.flush().unwrap();
+        drop(encoder);
+        for texture in &textures {
+            assert_eq!(references(texture), 1, "{name}");
+        }
     }
 }
 

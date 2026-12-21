@@ -957,15 +957,6 @@ impl D3d12H264Encoder {
         }
         self.wait(self.fence_value)?;
 
-        for barrier in before
-            .iter()
-            .chain(&middle)
-            .chain(&after)
-            .chain(&layout_back)
-        {
-            drop(unsafe { ManuallyDrop::into_inner(barrier.Anonymous.Transition.clone()) });
-        }
-
         let metadata = unsafe {
             let mut at = std::ptr::null_mut();
             self.resolved_readback.Map(
