@@ -1043,6 +1043,21 @@ fn rate_control(
     }
 }
 
+impl D3d12H264Encoder {
+    /// Submits a frame, as an IDR frame that starts a new GOP if `keyframe` is set.
+    pub fn submit_keyframe(
+        &mut self,
+        frame: EncoderFrame,
+        pts: Rational,
+        keyframe: bool,
+    ) -> Result<()> {
+        if keyframe {
+            self.in_gop = 0;
+        }
+        self.submit(frame, pts)
+    }
+}
+
 impl Encoder for D3d12H264Encoder {
     fn submit(&mut self, frame: EncoderFrame, pts: Rational) -> Result<()> {
         let EncoderFrame::D3d12(frame) = frame;

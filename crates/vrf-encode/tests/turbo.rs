@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use objc2_io_surface::IOSurfaceLockOptions;
-use vrf_encode::turbo::{LaneKind, TurboEncoder, TurboOptions};
+use vrf_encode::turbo::{LaneKind, Runs, TurboEncoder, TurboOptions};
 use vrf_encode::videotoolbox::VideoToolboxEncoder;
 use vrf_encode::videotoolbox::pool::{PixelFormat, PixelPool, PoolBuffer};
 use vrf_encode::x264::X264Encoder;
@@ -372,4 +372,123 @@ fn the_cpu_lane_keeps_the_top_edge_of_text_on_a_page_that_holds_still() {
         x264_over <= vt_over + 0.0005,
         "the x264 lane has {x264_over} of its luma over 8 against VideoToolbox's {vt_over}"
     );
+}
+
+fn interleaved(total: usize, run: usize, parallel: usize, order: &[usize]) -> Vec<usize> {
+    let mut waiting = order.iter().copied();
+    let mut active: Vec<_> = waiting
+        .by_ref()
+        .take(parallel)
+        .map(|r| r * run..((r + 1) * run).min(total))
+        .collect();
+    let mut frames = Vec::new();
+    let mut turn = 0;
+    while !active.is_empty() {
+        turn += 1;
+        let at = hash(turn) as usize % active.len();
+        frames.extend(active[at].by_ref().take(1 + hash(turn) as usize / 7 % 9));
+        if active[at].is_empty() {
+            active.swap_remove(at);
+            active.extend(waiting.next().map(|r| r * run..((r + 1) * run).min(total)));
+        }
+    }
+    frames
+}
+
+fn encode_runs(
+    codec: Codec,
+    options: TurboOptions,
+    frames: &[usize],
+) -> (Vec<Packet>, Vec<(LaneKind, u64)>) {
+    let mut encoder = TurboEncoder::with_options(config(codec), options).unwrap();
+    let pool = encoder.pool().clone();
+    let mut packets = Vec::new();
+    for &index in frames {
+        let buffer = pool.acquire().unwrap();
+        fill(&buffer, index);
+        encoder
+            .submit(EncoderFrame::PixelBuffer(buffer), time(index))
+            .unwrap();
+        packets.extend(encoder.drain().unwrap());
+    }
+    packets.extend(encoder.flush().unwrap());
+    let lanes = encoder
+        .lane_stats()
+        .iter()
+        .map(|lane| (lane.kind, lane.frames))
+        .collect();
+    encoder.finish().unwrap();
+    (packets, lanes)
+}
+
+fn runs(total: usize, frames: usize, parallel: usize) -> TurboOptions {
+    TurboOptions {
+        cpu_lane: false,
+        runs: Some(Runs {
+            total: total as u64,
+            frames: frames as u64,
+            parallel,
+        }),
+        ..turbo_options(20)
+    }
+}
+
+#[test]
+fn runs_that_arrive_together_encode_like_runs_that_arrive_one_by_one() {
+    let _engine = engine();
+    let (total, run) = (230, 50);
+    for codec in [Codec::H264, Codec::Hevc, Codec::ProRes422] {
+        let in_order: Vec<_> = (0..total).collect();
+        let (alone, _) = encode_runs(codec, runs(total, run, 1), &in_order);
+        assert_in_order(&alone, total);
+        let mixed = interleaved(total, run, 3, &[4, 1, 0, 3, 2]);
+        assert_ne!(mixed, in_order);
+        let (together, lanes) = encode_runs(codec, runs(total, run, 3), &mixed);
+        assert_in_order(&together, total);
+        assert_eq!(lanes.len(), 3);
+        for index in 0..total {
+            let (a, b) = (&alone[index], &together[index]);
+            assert_eq!(a.keyframe, b.keyframe, "{codec:?} frame {index}");
+            if codec == Codec::ProRes422 {
+                assert!(b.keyframe);
+            } else {
+                assert_eq!(b.keyframe, (index % run).is_multiple_of(20));
+                if !b.keyframe {
+                    assert_eq!(a.data, b.data, "{codec:?} frame {index}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_cpu_lane_helps_with_runs_that_arrive_together() {
+    let _engine = engine();
+    let mut options = runs(300, 100, 3);
+    options.cpu_lane = true;
+    let mixed = interleaved(300, 100, 3, &[2, 0, 1]);
+    let (packets, lanes) = encode_runs(Codec::H264, options, &mixed);
+    assert_in_order(&packets, 300);
+    for (index, packet) in packets.iter().enumerate() {
+        if (index % 100).is_multiple_of(20) {
+            assert!(nal_types(packet).contains(&5), "frame {index} is no IDR");
+        }
+    }
+    assert_eq!(lanes.len(), 4);
+    assert_eq!(lanes.iter().map(|(_, frames)| frames).sum::<u64>(), 300);
+}
+
+#[test]
+fn a_run_must_arrive_in_its_own_order() {
+    let _engine = engine();
+    let mut encoder = TurboEncoder::with_options(config(Codec::H264), runs(100, 50, 2)).unwrap();
+    let pool = encoder.pool().clone();
+    let buffer = pool.acquire().unwrap();
+    fill(&buffer, 0);
+    let mut submit = |index| encoder.submit(EncoderFrame::PixelBuffer(buffer.clone()), time(index));
+    submit(50).unwrap();
+    submit(0).unwrap();
+    submit(51).unwrap();
+    let error = submit(3).unwrap_err().to_string();
+    assert!(error.contains("frame 3 is out of order"), "{error}");
 }

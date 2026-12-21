@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use vrf_encode::nvenc::{
-    NvencEncoder, NvencSessions, Options, POOL_SIZE, PixelFormat, PoolFrame, Preset, RateControl,
-    Tuning, capabilities, nvidia_device,
+    NvencEncoder, NvencSessions, Options, POOL_SIZE, PixelFormat, PoolFrame, Preset, RangeSessions,
+    RateControl, Tuning, capabilities, nvidia_device,
 };
 use vrf_encode::{
     Codec, Encoder, EncoderConfig, EncoderFrame, Packet, Quality, Rational, StreamInfo,
@@ -270,6 +270,73 @@ fn three_sessions_write_one_stream_in_order() {
 #[test]
 fn a_repeated_frame_at_a_chunk_boundary_stays_in_its_own_session() {
     check_sessions(2, 10, &[20, 30, 31], "nv-two-sessions-repeat");
+}
+
+#[test]
+fn ranges_that_arrive_interleaved_write_one_stream_in_order() {
+    let _engine = engine();
+    let (frames, range) = (80u64, 25);
+    let frame_rate = Rational::new(30, 1);
+    let config = config(Codec::H264, frame_rate);
+    let device = nvidia_device().unwrap();
+    let render = |views: Vec<Vec<u64>>| {
+        let encoders = views
+            .iter()
+            .map(|_| NvencEncoder::with_pool_size(&device, config.clone(), options(0), 6).unwrap())
+            .collect();
+        let mut encoder = RangeSessions::new(encoders, range, frame_rate).unwrap();
+        let pools = encoder.pools();
+        let mut uploader = Uploader::new(&device, config.width, config.height, pools[0].format());
+        let mut packets = Vec::new();
+        let mut views: Vec<_> = views
+            .into_iter()
+            .map(|ranges| {
+                ranges
+                    .into_iter()
+                    .flat_map(|at| at * range..((at + 1) * range).min(frames))
+            })
+            .collect();
+        loop {
+            let mut idle = true;
+            for (view, pool) in views.iter_mut().zip(&pools) {
+                for index in view.by_ref().take(3) {
+                    idle = false;
+                    let mut frame = pool.acquire();
+                    uploader.write(&mut frame, flat(index as usize));
+                    encoder
+                        .submit(
+                            EncoderFrame::D3d12(frame),
+                            pts_of(index as usize, frame_rate),
+                        )
+                        .unwrap();
+                    packets.extend(encoder.drain().unwrap());
+                }
+            }
+            if idle {
+                break;
+            }
+        }
+        packets.extend(encoder.flush().unwrap());
+        (packets, encoder.finish().unwrap())
+    };
+    let (alone, _) = render(vec![vec![0, 1, 2, 3]]);
+    let (together, info) = render(vec![vec![3, 1], vec![0], vec![2]]);
+    assert_eq!(together.len(), frames as usize);
+    for (index, (packet, one)) in together.iter().zip(&alone).enumerate() {
+        assert!(same(packet.pts, pts_of(index, frame_rate)), "frame {index}");
+        assert_eq!(packet.keyframe, (index as u64).is_multiple_of(range));
+        assert_eq!(packet.keyframe, one.keyframe, "frame {index}");
+        if !packet.keyframe {
+            assert_eq!(packet.data, one.data, "frame {index}");
+        }
+    }
+    let scratch = Scratch::new("nv-ranges");
+    let file = scratch.path("out.mp4");
+    write_mp4(&file, together, &info, frame_rate);
+    assert_eq!(
+        decoded_indexes(&file, false),
+        (0..frames as i64).collect::<Vec<_>>()
+    );
 }
 
 #[test]

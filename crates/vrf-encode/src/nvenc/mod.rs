@@ -27,6 +27,7 @@ mod api;
 #[allow(dead_code)]
 mod guid;
 mod pool;
+mod range;
 mod sessions;
 #[allow(dead_code)]
 mod version;
@@ -34,6 +35,7 @@ mod version;
 use api::{Event, Session, zeroed};
 
 pub use pool::{InputPool, POOL_SIZE, PixelFormat, PoolFrame, Ready};
+pub use range::{PooledEncoder, RangeSessions};
 pub use sessions::NvencSessions;
 
 const NVIDIA: u32 = 0x10DE;
@@ -568,8 +570,8 @@ impl NvencEncoder {
     }
 
     /// Like [`NvencEncoder::new`], with `pool_size` input textures instead of [`POOL_SIZE`]. The
-    /// output ring keeps its depth: it bounds the frames inside the encoder, not the ones waiting
-    /// for it.
+    /// output ring is never deeper than [`POOL_SIZE`]: it bounds the frames inside the encoder,
+    /// not the ones waiting for it.
     pub fn with_pool_size(
         device: &ID3D12Device,
         config: EncoderConfig,
@@ -664,8 +666,9 @@ impl NvencEncoder {
 
         let bytes = if config.ten_bit { 2 } else { 1 };
         let size = (config.width as u64 * config.height as u64 * 3 / 2 * bytes).max(1 << 20);
-        let mut outputs = Vec::with_capacity(POOL_SIZE);
-        for _ in 0..POOL_SIZE {
+        let depth = pool_size.min(POOL_SIZE);
+        let mut outputs = Vec::with_capacity(depth);
+        for _ in 0..depth {
             let mut resource: Option<ID3D12Resource> = None;
             unsafe {
                 device.CreateCommittedResource(
