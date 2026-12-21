@@ -32,7 +32,8 @@ const ARRIVAL_WINDOW: Duration = Duration::from_millis(500);
 pub struct TurboOptions {
     /// Frames per closed GOP. Each chunk starts with an IDR frame and goes whole to one lane.
     pub chunk_frames: u32,
-    /// Threads for the libx264 lane; 0 lets libx264 choose. Leave cores for the renderer.
+    /// Threads for the libx264 lane; 0 lets libx264 choose, which is one and a half for each core,
+    /// shared out when there are several encoders. Leave cores for the renderer.
     pub x264_threads: u32,
     /// Adds the libx264 lane (H.264 only).
     pub cpu_lane: bool,
@@ -454,8 +455,9 @@ struct Open {
 ///
 /// With [`TurboOptions::runs`] the frames of several runs arrive interleaved. There is then a
 /// VideoToolbox session and a libx264 encoder for every run in progress, which share the media
-/// engine and the CPU, and a lane takes no chunk while it is inside another run's. Chunks count from the start of
-/// their run, so where the IDR frames are does not depend on how the runs were interleaved.
+/// engine and the CPU, and a lane takes no chunk while it is inside another run's. Chunks count
+/// from the start of their run, so where the IDR frames are does not depend on how the runs were
+/// interleaved.
 ///
 /// Packets leave in presentation order with `dts` equal to `pts`, and the stream parameters are
 /// one `avcC` that holds the SPS and PPS of every lane, so the file has one sample entry and the
@@ -605,10 +607,16 @@ impl TurboEncoder {
             Some(runs) => runs.parallel,
             None => 1,
         };
+        let threads = match (options.x264_threads, thread::available_parallelism()) {
+            (0, Ok(cores)) if cpu_lanes > 1 => {
+                (cores.get() * 3 / 2).div_ceil(cpu_lanes).max(2) as u32
+            }
+            (threads, _) => threads,
+        };
         for _ in 0..cpu_lanes {
             let mut lane_config = config.clone();
             lane_config.keyframe_interval = options.chunk_frames;
-            let encoder = X264Encoder::new(lane_config, options.x264_threads)?;
+            let encoder = X264Encoder::new(lane_config, threads)?;
             x264_record = Some(AvcRecord::parse(&encoder.stream_info()?.config)?);
             lanes.push(spawn(
                 LaneKind::X264,
