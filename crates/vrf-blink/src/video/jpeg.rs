@@ -170,6 +170,7 @@ impl Source<'_> {
         )
     }
 
+    #[inline(always)]
     fn luma_row(&self, y: usize, out: &mut [u8]) {
         let (luma, chroma) = self.lines(y);
         let pairs = out
@@ -189,6 +190,7 @@ impl Source<'_> {
     }
 
     /// Luma of row `y`, and the chroma ffmpeg takes from it: each pair's RGB sum.
+    #[inline(always)]
     fn chroma_row(&self, y: usize, out: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
         let (luma, chroma) = self.lines(y);
         let pairs = out
@@ -229,6 +231,7 @@ struct Plane {
 impl Plane {
     /// The quantised levels of block (`bx`, `by`) in zigzag order. Samples past the edge repeat
     /// the last row and column.
+    #[inline(always)]
     fn block(&self, bx: usize, by: usize) -> [i32; 64] {
         let (x0, y0) = (bx * 8, by * 8);
         #[cfg(target_arch = "aarch64")]
@@ -500,6 +503,7 @@ struct Bits {
 }
 
 impl Bits {
+    #[inline(always)]
     fn put(&mut self, code: u32, length: u32) {
         self.acc = (self.acc << length) | u64::from(code);
         self.count += length;
@@ -521,6 +525,7 @@ impl Bits {
         self.acc &= (1 << self.count) - 1;
     }
 
+    #[inline(always)]
     fn finish(mut self) -> Vec<u8> {
         let pad = (8 - self.count % 8) % 8;
         self.acc = (self.acc << pad) | ((1 << pad) - 1);
@@ -543,18 +548,21 @@ struct Coder {
 }
 
 impl Coder {
+    #[inline(always)]
     fn magnitude(value: i32) -> (u32, u32) {
         let size = 32 - value.unsigned_abs().leading_zeros();
         let bits = if value < 0 { value - 1 } else { value } as u32 & ((1 << size) - 1);
         (size, bits)
     }
 
+    #[inline(always)]
     fn symbol(codes: &Codes, symbol: usize, size: u32, extra: u32, bits: &mut Bits) {
         let (code, length) = codes.0[symbol];
         bits.put((u32::from(code) << size) | extra, u32::from(length) + size);
     }
 
     /// Writes a block given in zigzag order.
+    #[inline(always)]
     fn block(&self, bits: &mut Bits, levels: &[i32; 64], predictor: &mut i32) {
         let (size, extra) = Coder::magnitude(levels[0] - *predictor);
         *predictor = levels[0];
@@ -585,9 +593,103 @@ impl Coder {
     }
 }
 
+/// Converts the rows of one band, `luma`, `cb` and `cr` starting at chroma row `first`.
+#[inline(always)]
+fn convert_band(source: &Source, first: usize, luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
+    let (w, cw) = (source.width, source.width / 2);
+    for (row, (luma, (cb, cr))) in luma
+        .chunks_mut(2 * w)
+        .zip(cb.chunks_mut(cw).zip(cr.chunks_mut(cw)))
+        .enumerate()
+    {
+        let y = 2 * (first + row);
+        let (even, odd) = luma.split_at_mut(w);
+        source.luma_row(y, even);
+        source.chroma_row(y + 1, odd, cb, cr);
+    }
+}
+
+struct Scan {
+    luma: Plane,
+    cb: Plane,
+    cr: Plane,
+    mcus_x: usize,
+    luma_coder: Coder,
+    chroma_coder: Coder,
+}
+
+impl Scan {
+    /// The entropy-coded bytes of MCU row `my`, one restart interval.
+    #[inline(always)]
+    fn row(&self, my: usize) -> Vec<u8> {
+        let mut bits = Bits::default();
+        let mut predictors = [0i32; 3];
+        for mx in 0..self.mcus_x {
+            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let levels = self.luma.block(2 * mx + dx, 2 * my + dy);
+                self.luma_coder
+                    .block(&mut bits, &levels, &mut predictors[0]);
+            }
+            self.chroma_coder
+                .block(&mut bits, &self.cb.block(mx, my), &mut predictors[1]);
+            self.chroma_coder
+                .block(&mut bits, &self.cr.block(mx, my), &mut predictors[2]);
+        }
+        bits.finish()
+    }
+}
+
+/// The same integer code compiled for AVX2, which x86-64's baseline cannot vectorise: it has no
+/// 32-bit lane multiply.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{Scan, Source};
+
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) fn convert_band(
+        source: &Source,
+        first: usize,
+        luma: &mut [u8],
+        cb: &mut [u8],
+        cr: &mut [u8],
+    ) {
+        super::convert_band(source, first, luma, cb, cr);
+    }
+
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) fn row(scan: &Scan, my: usize) -> Vec<u8> {
+        scan.row(my)
+    }
+
+    pub(super) fn available() -> bool {
+        is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi1")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("lzcnt")
+            && is_x86_feature_detected!("popcnt")
+    }
+}
+
 /// The JPEG file ffmpeg writes for a frame of `width` x `height` given as tightly packed NV12
 /// (chroma rows of `2 * ceil(width / 2)` bytes) in the clip's matrix and range.
 pub fn encode(nv12: &[u8], width: u32, height: u32, bt709: bool, full: bool) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    let wide = avx2::available();
+    #[cfg(not(target_arch = "x86_64"))]
+    let wide = false;
+    encode_with(wide, nv12, width, height, bt709, full)
+}
+
+/// [`encode`], with the AVX2 build of the loops if `wide`, which the caller has checked the
+/// processor for.
+fn encode_with(
+    wide: bool,
+    nv12: &[u8],
+    width: u32,
+    height: u32,
+    bt709: bool,
+    full: bool,
+) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let source = Source {
         nv12,
@@ -607,16 +709,12 @@ pub fn encode(nv12: &[u8], width: u32, height: u32, bt709: bool, full: bool) -> 
         for (index, (luma, (cb, cr))) in luma_bands.zip(chroma_bands).enumerate() {
             let source = &source;
             scope.spawn(move || {
-                let rows = luma.chunks_mut(2 * w);
-                for (row, (luma, (cb, cr))) in rows
-                    .zip(cb.chunks_mut(cw).zip(cr.chunks_mut(cw)))
-                    .enumerate()
-                {
-                    let y = 2 * (index * band + row);
-                    let (even, odd) = luma.split_at_mut(w);
-                    source.luma_row(y, even);
-                    source.chroma_row(y + 1, odd, cb, cr);
+                let first = index * band;
+                #[cfg(target_arch = "x86_64")]
+                if wide {
+                    return unsafe { avx2::convert_band(source, first, luma, cb, cr) };
                 }
+                convert_band(source, first, luma, cb, cr);
             });
         }
     });
@@ -640,26 +738,26 @@ pub fn encode(nv12: &[u8], width: u32, height: u32, bt709: bool, full: bool) -> 
     };
 
     let (mcus_x, mcus_y) = (w.div_ceil(16), h.div_ceil(16));
-    let luma_coder = Coder {
-        dc: Codes::of(&DC_LUMA),
-        ac: Codes::of(&AC_LUMA),
-    };
-    let chroma_coder = Coder {
-        dc: Codes::of(&DC_CHROMA),
-        ac: Codes::of(&AC_CHROMA),
+    let scan = Scan {
+        luma,
+        cb,
+        cr,
+        mcus_x,
+        luma_coder: Coder {
+            dc: Codes::of(&DC_LUMA),
+            ac: Codes::of(&AC_LUMA),
+        },
+        chroma_coder: Coder {
+            dc: Codes::of(&DC_CHROMA),
+            ac: Codes::of(&AC_CHROMA),
+        },
     };
     let row = |my: usize| {
-        let mut bits = Bits::default();
-        let mut predictors = [0i32; 3];
-        for mx in 0..mcus_x {
-            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                let levels = luma.block(2 * mx + dx, 2 * my + dy);
-                luma_coder.block(&mut bits, &levels, &mut predictors[0]);
-            }
-            chroma_coder.block(&mut bits, &cb.block(mx, my), &mut predictors[1]);
-            chroma_coder.block(&mut bits, &cr.block(mx, my), &mut predictors[2]);
+        #[cfg(target_arch = "x86_64")]
+        if wide {
+            return unsafe { avx2::row(&scan, my) };
         }
-        bits.finish()
+        scan.row(my)
     };
     let mut rows: Vec<Vec<u8>> = vec![Vec::new(); mcus_y];
     let band = mcus_y.div_ceil(THREADS).max(1);
@@ -781,14 +879,15 @@ mod tests {
                 "40fbc66622f50ac421c799b830a5ff67de4559422c11ac6ff6b3238aeefebf4e",
             ),
         ] {
-            let file = encode(
-                &frame(width, height, seed),
-                width as u32,
-                height as u32,
-                bt709,
-                full,
-            );
-            assert_eq!(digest(&file), expected, "{width}x{height}");
+            let nv12 = frame(width, height, seed);
+            #[cfg(target_arch = "x86_64")]
+            let builds = [false, avx2::available()];
+            #[cfg(not(target_arch = "x86_64"))]
+            let builds = [false];
+            for wide in builds {
+                let file = encode_with(wide, &nv12, width as u32, height as u32, bt709, full);
+                assert_eq!(digest(&file), expected, "{width}x{height} wide {wide}");
+            }
         }
     }
 
