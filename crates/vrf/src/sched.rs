@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use anyhow::{Result, bail, ensure};
@@ -20,6 +21,7 @@ pub struct Stats {
 struct State<F> {
     next: u64,
     slots: Vec<Option<Submission<F>>>,
+    arrived: Option<VecDeque<(u64, F)>>,
     last: Option<F>,
     producers: usize,
     consumer_gone: bool,
@@ -45,10 +47,22 @@ impl<F> Shared<F> {
 /// released. A producer further ahead blocks in [`Producer::submit`].
 pub fn ordered<F: Clone>(capacity: usize) -> (Producer<F>, Consumer<F>) {
     assert!(capacity > 0, "capacity must be positive");
+    queue(capacity, None)
+}
+
+/// Creates a queue that releases frames in the order they were submitted, whatever their index.
+/// It holds any number of frames, so what bounds it is where the frames come from, and it takes
+/// no [`Submission::Repeat`], because the frame released before may be another producer's.
+pub fn arrival<F: Clone>() -> (Producer<F>, Consumer<F>) {
+    queue(0, Some(VecDeque::new()))
+}
+
+fn queue<F>(capacity: usize, arrived: Option<VecDeque<(u64, F)>>) -> (Producer<F>, Consumer<F>) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             next: 0,
             slots: (0..capacity).map(|_| None).collect(),
+            arrived,
             last: None,
             producers: 1,
             consumer_gone: false,
@@ -82,6 +96,18 @@ impl<F> Producer<F> {
             "frame 0 cannot repeat a previous frame"
         );
         let mut state = self.shared.lock();
+        if state.arrived.is_some() {
+            ensure!(!state.consumer_gone, "the consumer is gone");
+            ensure!(!state.aborted, "another producer failed");
+            let Submission::Frame(frame) = submission else {
+                bail!("frame {index} repeats a frame the queue does not know");
+            };
+            state.stats.buffered += 1;
+            state.stats.high_water = state.stats.high_water.max(state.stats.buffered);
+            state.arrived.as_mut().unwrap().push_back((index, frame));
+            self.shared.ready.notify_one();
+            return Ok(());
+        }
         let capacity = state.slots.len() as u64;
         ensure!(
             index >= state.next,
@@ -156,12 +182,27 @@ pub struct Consumer<F> {
 }
 
 impl<F: Clone> Consumer<F> {
-    /// Returns the next frame in index order, or `None` once every producer is gone and the
+    /// Returns the next frame, in index order unless this is an [`arrival`] queue, or `None` once every producer is gone and the
     /// buffer is empty. Fails if producers are gone but a later frame is buffered behind a gap.
     pub fn recv(&mut self) -> Result<Option<(u64, F)>> {
         let mut state = self.shared.lock();
         loop {
             ensure!(!state.aborted, "a producer failed");
+            if let Some(arrived) = &mut state.arrived {
+                if let Some(frame) = arrived.pop_front() {
+                    state.stats.buffered -= 1;
+                    return Ok(Some(frame));
+                }
+                if state.producers == 0 {
+                    return Ok(None);
+                }
+                state = self
+                    .shared
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             let capacity = state.slots.len() as u64;
             let index = state.next;
             if let Some(submission) = state.slots[(index % capacity) as usize].take() {

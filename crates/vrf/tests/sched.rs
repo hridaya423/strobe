@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use vrf::sched::{Submission, ordered};
+use vrf::sched::{Submission, arrival, ordered};
 
 struct Xorshift(u64);
 
@@ -199,4 +199,34 @@ fn aborting_unblocks_producers_and_fails_the_consumer() {
     assert!(blocked.join().unwrap().is_err());
     assert!(producer.submit(0, Submission::Frame(0)).is_err());
     assert!(consumer.recv().is_err());
+}
+
+#[test]
+fn an_arrival_queue_never_waits_for_the_frames_before() {
+    let (producer, mut consumer) = arrival::<u64>();
+    let other = producer.clone();
+    other.submit(500, Submission::Frame(500)).unwrap();
+    producer.submit(3, Submission::Frame(3)).unwrap();
+    assert_eq!(consumer.recv().unwrap(), Some((500, 500)));
+    assert_eq!(consumer.recv().unwrap(), Some((3, 3)));
+    assert!(producer.submit(4, Submission::Repeat).is_err());
+    let waiting = thread::spawn(move || consumer.recv().map(|frame| (frame, consumer)));
+    producer.submit(501, Submission::Frame(501)).unwrap();
+    let (frame, mut consumer) = waiting.join().unwrap().unwrap();
+    assert_eq!(frame, Some((501, 501)));
+    drop((producer, other));
+    assert_eq!(consumer.recv().unwrap(), None);
+}
+
+#[test]
+fn an_abort_stops_an_arrival_queue_on_both_sides() {
+    let (producer, mut consumer) = arrival::<u64>();
+    let other = producer.clone();
+    producer.submit(0, Submission::Frame(0)).unwrap();
+    producer.abort();
+    assert!(other.submit(1, Submission::Frame(1)).is_err());
+    assert!(consumer.recv().is_err());
+    let (producer, consumer) = arrival::<u64>();
+    drop(consumer);
+    assert!(producer.submit(0, Submission::Frame(0)).is_err());
 }
