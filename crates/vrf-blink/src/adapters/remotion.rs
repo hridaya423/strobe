@@ -933,10 +933,13 @@ impl Renderer {
                 },
                 |done, index, seen: &FrameAssets| {
                     if let Some(live) = &live {
-                        live.report(
-                            index as usize,
-                            audio_assets(&seen.assets).unwrap_or_default(),
-                        );
+                        let assets = audio_assets(&seen.assets).unwrap_or_default();
+                        if !assets.is_empty() {
+                            config
+                                .audio_bit_rate
+                                .store(AUDIO_BIT_RATE, Ordering::Relaxed);
+                        }
+                        live.report(index as usize, assets);
                     }
                     progress.frame(done)
                 },
