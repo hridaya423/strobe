@@ -683,6 +683,12 @@ impl D3d12H264Encoder {
         &self.pool
     }
 
+    /// Numbers the IDR frames from `first`. Frames are coded with fixed quantisers, so this is all
+    /// that a stream carries over from what the encoder did before.
+    pub fn number_idr_frames_from(&mut self, first: u64) {
+        self.idr_id = (first % 65536) as u32;
+    }
+
     /// Submits a frame, as an IDR frame if `keyframe` is set. The keyframe interval counts from
     /// the last IDR frame.
     pub fn submit_keyframe(
@@ -1053,21 +1059,6 @@ fn rate_control(
             Numerator: config.frame_rate.num as u32,
             Denominator: config.frame_rate.den as u32,
         },
-    }
-}
-
-impl D3d12H264Encoder {
-    /// Submits a frame, as an IDR frame that starts a new GOP if `keyframe` is set.
-    pub fn submit_keyframe(
-        &mut self,
-        frame: EncoderFrame,
-        pts: Rational,
-        keyframe: bool,
-    ) -> Result<()> {
-        if keyframe {
-            self.in_gop = 0;
-        }
-        self.submit(frame, pts)
     }
 }
 

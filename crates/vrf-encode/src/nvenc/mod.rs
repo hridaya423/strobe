@@ -801,6 +801,9 @@ impl NvencEncoder {
     /// Forgets the frames submitted so far: the next one is an IDR frame, and rate control starts
     /// over, so what follows is encoded as it would be in a new session.
     pub fn restart(&mut self) -> Result<()> {
+        if self.submitted == 0 {
+            return Ok(());
+        }
         let mut params: nv::NV_ENC_RECONFIGURE_PARAMS = unsafe { zeroed() };
         params.version = version::NV_ENC_RECONFIGURE_PARAMS_VER;
         self.init.encodeConfig = &mut *self.settings;

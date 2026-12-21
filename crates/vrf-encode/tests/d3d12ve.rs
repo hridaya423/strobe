@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use vrf_encode::d3d12ve::{D3d12H264Encoder, video_devices};
-use vrf_encode::nvenc::Ready;
+use vrf_encode::nvenc::{RangeSessions, Ready};
 use vrf_encode::{
     Codec, Encoder, EncoderConfig, EncoderFrame, Packet, Quality, Rational, StreamInfo,
 };
@@ -265,6 +265,68 @@ fn stream(device: &ID3D12Device, frames: usize, pool: usize) -> (Vec<Packet>, St
         assert!(same(packet.pts, pts_of(index, config.frame_rate)));
     }
     (packets, info)
+}
+
+fn ranges(device: &ID3D12Device, frames: u64, views: &[&[u64]]) -> (Vec<Packet>, StreamInfo) {
+    let range = 15;
+    let mut config = config(WIDTH as u32, HEIGHT as u32, Quality::High);
+    config.keyframe_interval = 7;
+    let encoders = views
+        .iter()
+        .map(|_| D3d12H264Encoder::new(device, &config, 6).unwrap())
+        .collect();
+    let mut encoder = RangeSessions::new(encoders, range, config.frame_rate).unwrap();
+    let pools = encoder.pools();
+    let mut uploader = Uploader::new(device, config.width, config.height, pools[0].format());
+    let mut packets = Vec::new();
+    let mut views: Vec<_> = views
+        .iter()
+        .map(|ranges| {
+            ranges
+                .iter()
+                .flat_map(|at| at * range..((at + 1) * range).min(frames))
+        })
+        .collect();
+    for _ in 0..frames {
+        for (view, pool) in views.iter_mut().zip(&pools) {
+            for index in view.by_ref().take(3) {
+                let mut frame = pool.acquire();
+                uploader.write(&mut frame, moving(index as u32, WIDTH, HEIGHT));
+                let pts = pts_of(index as usize, config.frame_rate);
+                encoder.submit(EncoderFrame::D3d12(frame), pts).unwrap();
+                packets.extend(encoder.drain().unwrap());
+            }
+        }
+    }
+    packets.extend(encoder.flush().unwrap());
+    let info = encoder.finish().unwrap();
+    uploader.settle();
+    (packets, info)
+}
+
+#[test]
+fn ranges_from_several_sessions_make_the_stream_of_one() {
+    for (name, device) in devices() {
+        let (alone, _) = ranges(&device, 52, &[&[0, 1, 2, 3]]);
+        let (together, info) = ranges(&device, 52, &[&[3, 1], &[0], &[2]]);
+        assert_eq!(together.len(), 52, "{name}");
+        let repeats = ranges(&device, 52, &[&[0, 1, 2, 3]])
+            .0
+            .iter()
+            .zip(&alone)
+            .all(|(again, one)| again.data == one.data);
+        println!("{name}: an encoder repeats itself: {repeats}");
+        for (index, (packet, one)) in together.iter().zip(&alone).enumerate() {
+            assert!(same(packet.pts, one.pts), "{name}: frame {index}");
+            assert_eq!(packet.keyframe, (index % 15).is_multiple_of(7), "{name}");
+            assert!(!repeats || packet.data == one.data, "{name}: frame {index}");
+        }
+        let scratch = Scratch::new("d3d12ve-ranges");
+        let file = scratch.path("out.mp4");
+        write_mp4(&file, together, &info, Rational::new(30000, 1001));
+        let worst = worst_moving_psnr(&file, 52);
+        assert!(worst > 30.0, "{name}: {worst:.1} dB");
+    }
 }
 
 #[test]

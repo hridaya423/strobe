@@ -10,8 +10,9 @@ use crate::{Encoder, EncoderFrame, Packet, Rational, StreamInfo};
 pub trait PooledEncoder: Encoder {
     fn pool(&self) -> &InputPool;
 
-    /// Drops what the encoder carries over from earlier frames. The next frame starts a range.
-    fn restart(&mut self) -> Result<()>;
+    /// Drops what the encoder carries over from earlier frames. The next frame is `first` of the
+    /// timeline and starts a range.
+    fn restart(&mut self, first: u64) -> Result<()>;
 
     /// Submits a frame, as an IDR frame if `keyframe` is set.
     fn submit_keyframe(&mut self, frame: EncoderFrame, pts: Rational, keyframe: bool)
@@ -23,7 +24,7 @@ impl PooledEncoder for NvencEncoder {
         NvencEncoder::pool(self)
     }
 
-    fn restart(&mut self) -> Result<()> {
+    fn restart(&mut self, _first: u64) -> Result<()> {
         NvencEncoder::restart(self)
     }
 
@@ -42,7 +43,8 @@ impl PooledEncoder for D3d12H264Encoder {
         D3d12H264Encoder::pool(self)
     }
 
-    fn restart(&mut self) -> Result<()> {
+    fn restart(&mut self, first: u64) -> Result<()> {
+        self.number_idr_frames_from(first);
         Ok(())
     }
 
@@ -150,8 +152,8 @@ impl<E: PooledEncoder> Encoder for RangeSessions<E> {
             "frame {index} is out of order in its range; the session expected {:?}",
             lane.next
         );
-        if starts && lane.submitted > 0 {
-            lane.encoder.restart()?;
+        if starts {
+            lane.encoder.restart(index)?;
         }
         lane.encoder.submit_keyframe(frame, time, starts)?;
         lane.waiting.push_back(index);
