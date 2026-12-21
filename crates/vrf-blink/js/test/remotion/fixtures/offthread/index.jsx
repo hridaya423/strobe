@@ -37,12 +37,20 @@ const Frozen = () => (
 
 const Alpha = () => <OffthreadVideo src={SRC} transparent />;
 
+const Twice = () => (
+  <>
+    <OffthreadVideo src={SRC} />
+    <OffthreadVideo src={SRC} startFrom={20} />
+  </>
+);
+
 const Root = () => (
   <>
     <Composition id="Rates" component={Rates} width={64} height={64} fps={30} durationInFrames={90} />
     <Composition id="Negative" component={Negative} width={64} height={64} fps={30} durationInFrames={40} />
     <Composition id="Looped" component={Looped} width={64} height={64} fps={30} durationInFrames={40} />
     <Composition id="Frozen" component={Frozen} width={64} height={64} fps={30} durationInFrames={40} />
+    <Composition id="Twice" component={Twice} width={64} height={64} fps={30} durationInFrames={40} />
     <Composition id="Alpha" component={Alpha} width={64} height={64} fps={30} durationInFrames={40} />
   </>
 );
