@@ -474,7 +474,9 @@ fn the_cpu_lane_helps_with_runs_that_arrive_together() {
             assert!(nal_types(packet).contains(&5), "frame {index} is no IDR");
         }
     }
-    assert_eq!(lanes.len(), 4);
+    assert_eq!(lanes.len(), 6);
+    let cpu = lanes.iter().filter(|(kind, _)| *kind == LaneKind::X264);
+    assert!(cpu.map(|(_, frames)| frames).sum::<u64>() > 0, "{lanes:?}");
     assert_eq!(lanes.iter().map(|(_, frames)| frames).sum::<u64>(), 300);
 }
 
