@@ -4,6 +4,7 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -572,6 +573,11 @@ pub fn render(
         .then(|| -> Result<_> {
             let project_dir = crate::canonical(&options.project)?;
             let clips = hyperframes_clips(&page.tracks, track_file(&project_dir))?;
+            if !clips.is_empty() {
+                config
+                    .audio_bit_rate
+                    .store(AUDIO_BIT_RATE, Ordering::Relaxed);
+            }
             let (from, length) = (
                 audio_samples(first, frame_rate),
                 audio_samples(composition.frames, frame_rate),

@@ -1,7 +1,9 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, Result, ensure};
 
@@ -208,33 +210,79 @@ impl AudioTrack {
     }
 }
 
-const INTERLEAVE_SECONDS: f64 = 0.5;
-const FINAL_BUFFER_BYTES: usize = 1 << 20;
+const INTERLEAVES_PER_SECOND: u64 = 2;
 
-enum Piece {
-    Video { from: u64, len: u64 },
-    Audio { first: usize, last: usize },
+#[derive(Clone, Copy)]
+struct Slot {
+    offset: u64,
+    capacity: u64,
 }
 
 struct Plan {
     video: Vec<Chunk>,
     audio: Vec<Chunk>,
-    pieces: Vec<Piece>,
+}
+
+struct Run {
+    first: usize,
+    last: usize,
+}
+
+struct Layout {
+    front: u64,
+    wide: bool,
+    moov: Vec<u8>,
+}
+
+const FTYP_MAX: u64 = 32;
+const FREE_HEADER: u64 = 8;
+const WIDE_MDAT_HEADER: u64 = 16;
+const MOOV_BASE: u64 = 4096;
+const MOOV_PER_FRAME: u64 = 16;
+const MOOV_PER_SECOND: u64 = 256;
+const SHIFT_BUFFER_BYTES: u64 = 1 << 23;
+
+fn front_for(frames: u64, seconds: u64) -> u64 {
+    FTYP_MAX
+        + MOOV_BASE
+        + MOOV_PER_FRAME * frames
+        + MOOV_PER_SECOND * seconds
+        + FREE_HEADER
+        + WIDE_MDAT_HEADER
+}
+
+fn slot_capacity(bit_rate: u32) -> u64 {
+    match bit_rate {
+        0 => 0,
+        rate => u64::from(rate) / 8 * 513 / 1000 + 1024,
+    }
 }
 
 /// Writes an MP4 or MOV file with `moov` before `mdat`.
 ///
-/// Sample data goes to `<path>.mdat` while writing, and `finish` assembles the final file from it.
+/// Sample data goes straight into `<path>.part`, behind a front region that [`Muxer::reserve`]
+/// sizes. `finish` writes `ftyp`, `moov` and a `free` box that fills the rest of that region, then
+/// renames the file to `path`, so no sample is copied. A `moov` longer than the region makes
+/// `finish` move the sample data forward to fit it.
+///
 /// Each chunk started with [`Muxer::start_chunk`] becomes one run of samples that points at its own
 /// `stsd` entry. Chunks with equal configs share an entry. The presentation timeline starts at the
 /// smallest pts: when B-frames put it after the first dts, an edit list hides the gap.
 ///
-/// An audio track set with [`Muxer::set_audio`] is written in `finish`, interleaved with the video
-/// in runs of about half a second. When audio is present the movie timescale is the least common
-/// multiple of the video timescale and the sample rate, so the audio edit list is exact.
+/// An audio track set with [`Muxer::set_audio`] is written in `finish` in runs of half a second.
+/// After [`Muxer::interleave`], each half second of video is followed by a slot that its run fills.
+/// A run with no slot, or too long for it, goes after the video. When audio is present the movie
+/// timescale is the least common multiple of the video timescale and the sample rate, so the audio
+/// edit list is exact.
 pub struct Muxer {
     path: PathBuf,
-    tmp_path: PathBuf,
+    part: PathBuf,
+    front: u64,
+    finished: bool,
+    audio_bit_rate: Arc<AtomicU32>,
+    slots: Vec<Slot>,
+    ticks: u64,
+    chunk_starts: bool,
     container: Container,
     timescale: u32,
     wide: bool,
@@ -257,13 +305,27 @@ pub struct Muxer {
 impl Muxer {
     pub fn create(path: &Path, container: Container, timescale: u32) -> Result<Muxer> {
         ensure!(timescale > 0, "timescale must be positive");
-        let mut tmp_name: OsString = path.as_os_str().to_owned();
-        tmp_name.push(".mdat");
-        let tmp_path = PathBuf::from(tmp_name);
-        let mdat = File::create(&tmp_path).with_context(|| format!("create {tmp_path:?}"))?;
+        let mut part_name: OsString = path.as_os_str().to_owned();
+        part_name.push(".part");
+        let part = PathBuf::from(part_name);
+        let mut mdat = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part)
+            .with_context(|| format!("create {part:?}"))?;
+        let front = front_for(0, 0);
+        mdat.seek(SeekFrom::Start(front))?;
         Ok(Muxer {
             path: path.to_owned(),
-            tmp_path,
+            part,
+            front,
+            finished: false,
+            audio_bit_rate: Arc::default(),
+            slots: Vec::new(),
+            ticks: 0,
+            chunk_starts: false,
             container,
             timescale,
             wide: false,
@@ -282,6 +344,23 @@ impl Muxer {
             max_end: i64::MIN,
             audio: None,
         })
+    }
+
+    /// Sizes the region in front of the sample data for the `moov` of `frames` video samples of
+    /// `frame_duration` ticks each, with audio as long. Call it before the first write.
+    pub fn reserve(&mut self, frames: u64, frame_duration: u32) -> Result<()> {
+        ensure!(self.sizes.is_empty(), "reserve after the first write");
+        let seconds = (frames * u64::from(frame_duration)).div_ceil(u64::from(self.timescale));
+        self.front = front_for(frames, seconds);
+        self.mdat.seek(SeekFrom::Start(self.front))?;
+        Ok(())
+    }
+
+    /// Leaves room for audio of `audio_bit_rate` bits per second after each half second of video
+    /// written from now on. The rate is read at each of those points, and 0 leaves no room, so it
+    /// can be stored once a render finds out that it has sound.
+    pub fn interleave(&mut self, audio_bit_rate: Arc<AtomicU32>) {
+        self.audio_bit_rate = audio_bit_rate;
     }
 
     /// Adds the audio track. The first call wins; there is one audio track per file.
@@ -359,6 +438,7 @@ impl Muxer {
             samples: 0,
             offset: 0,
         });
+        self.chunk_starts = true;
         Ok(())
     }
 
@@ -366,7 +446,7 @@ impl Muxer {
         let chunk = self.open.as_mut().context("write before start_chunk")?;
         ensure!(!sample.data.is_empty(), "empty sample");
         ensure!(sample.duration > 0, "sample duration must be positive");
-        if chunk.samples == 0 {
+        if self.chunk_starts {
             ensure!(sample.keyframe, "a chunk must start with a keyframe");
         }
         if self.sizes.is_empty() {
@@ -386,6 +466,7 @@ impl Muxer {
             chunk.offset = self.mdat_len;
         }
         chunk.samples += 1;
+        self.chunk_starts = false;
         self.mdat_len += sample.data.len() as u64;
         self.sizes.push(size);
         self.durations.push(sample.duration);
@@ -396,191 +477,153 @@ impl Muxer {
         self.next_dts = sample.dts + i64::from(sample.duration);
         self.min_pts = self.min_pts.min(sample.pts);
         self.max_end = self.max_end.max(sample.pts + i64::from(sample.duration));
+        self.ticks += u64::from(sample.duration);
+        self.leave_slots()
+    }
+
+    fn leave_slots(&mut self) -> Result<()> {
+        while self.ticks * INTERLEAVES_PER_SECOND
+            >= (self.slots.len() as u64 + 1) * u64::from(self.timescale)
+        {
+            let capacity = slot_capacity(self.audio_bit_rate.load(Ordering::Relaxed));
+            if capacity > 0 {
+                if let Some(entry) = self.open.as_ref().map(|c| c.entry) {
+                    self.close_chunk();
+                    self.open = Some(Chunk {
+                        entry,
+                        samples: 0,
+                        offset: 0,
+                    });
+                }
+                io::copy(&mut io::repeat(0).take(capacity), &mut self.mdat)?;
+            }
+            self.slots.push(Slot {
+                offset: self.mdat_len,
+                capacity,
+            });
+            self.mdat_len += capacity;
+        }
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<()> {
         self.close_chunk();
         ensure!(!self.sizes.is_empty(), "no samples written");
-        self.mdat.flush()?;
 
         let ftyp = self.ftyp();
-        let plan = self.plan();
-        let (wide, moov) = self.header(&ftyp, &plan)?;
-
-        let mut part_name: OsString = self.path.as_os_str().to_owned();
-        part_name.push(".part");
-        let part = PathBuf::from(part_name);
-        let written = self
-            .write_final(&part, &ftyp, &moov, wide, &plan)
-            .and_then(|()| {
-                fs::rename(&part, &self.path)
-                    .with_context(|| format!("rename {part:?} to {:?}", self.path))
-            });
-        if written.is_err() {
-            let _ = fs::remove_file(&part);
-        }
-        written
-    }
-
-    fn write_final(
-        &self,
-        part: &Path,
-        ftyp: &[u8],
-        moov: &[u8],
-        wide: bool,
-        plan: &Plan,
-    ) -> Result<()> {
-        let mdat_len = self.mdat_len + self.audio_len();
-        let mut out = BufWriter::with_capacity(
-            FINAL_BUFFER_BYTES,
-            File::create(part).with_context(|| format!("create {part:?}"))?,
-        );
-        out.write_all(ftyp)?;
-        out.write_all(moov)?;
-        if wide {
-            out.write_all(&1u32.to_be_bytes())?;
-            out.write_all(b"mdat")?;
-            out.write_all(&(mdat_len + 16).to_be_bytes())?;
-        } else {
-            out.write_all(&(mdat_len as u32 + 8).to_be_bytes())?;
-            out.write_all(b"mdat")?;
-        }
-        let mut video = File::open(&self.tmp_path)?;
-        for piece in &plan.pieces {
-            match *piece {
-                Piece::Video { from, len } => {
-                    video.seek(SeekFrom::Start(from))?;
-                    let copied = io::copy(&mut (&mut video).take(len), &mut out)?;
-                    ensure!(
-                        copied == len,
-                        "{:?} holds {copied} of the {len} sample bytes at {from}",
-                        self.tmp_path
-                    );
+        let (plan, runs) = self.plan();
+        let mut payload = self.mdat_len;
+        if let Some(audio) = &self.audio {
+            for (chunk, run) in plan.audio.iter().zip(&runs) {
+                if chunk.offset >= self.mdat_len {
+                    for packet in &audio.packets[run.first..run.last] {
+                        self.mdat.write_all(packet)?;
+                        payload += packet.len() as u64;
+                    }
                 }
-                Piece::Audio { first, last } => {
-                    for packet in &self.audio.as_ref().unwrap().packets[first..last] {
-                        out.write_all(packet)?;
+            }
+            for (chunk, run) in plan.audio.iter().zip(&runs) {
+                if chunk.offset < self.mdat_len {
+                    self.mdat.seek(SeekFrom::Start(self.front + chunk.offset))?;
+                    for packet in &audio.packets[run.first..run.last] {
+                        self.mdat.write_all(packet)?;
                     }
                 }
             }
         }
-        out.flush()?;
+        self.mdat.flush()?;
+
+        let layout = self.layout(&ftyp, &plan, payload)?;
+        self.write_front(&ftyp, &layout, payload)?;
+        fs::rename(&self.part, &self.path)
+            .with_context(|| format!("rename {:?} to {:?}", self.part, self.path))?;
+        self.finished = true;
         Ok(())
     }
 
-    fn header(&self, ftyp: &[u8], plan: &Plan) -> Result<(bool, Vec<u8>)> {
-        let widest = self.moov(true, 0, plan)?.len() as u64;
-        let wide = self.wide
-            || ftyp.len() as u64 + widest + 16 + self.mdat_len + self.audio_len() > u32::MAX as u64;
-        let header_len = if wide { 16 } else { 8 };
-        let moov_len = self.moov(wide, 0, plan)?.len();
-        let base = (ftyp.len() + moov_len + header_len) as u64;
-        Ok((wide, self.moov(wide, base, plan)?))
+    fn layout(&self, ftyp: &[u8], plan: &Plan, payload: u64) -> Result<Layout> {
+        let mut front = self.front;
+        let mut wide = self.wide;
+        loop {
+            wide |= front + payload > u64::from(u32::MAX);
+            let moov = self.moov(wide, front, plan)?;
+            let need = ftyp.len() as u64 + moov.len() as u64 + FREE_HEADER + WIDE_MDAT_HEADER;
+            if need <= front {
+                return Ok(Layout { front, wide, moov });
+            }
+            front = need;
+        }
     }
 
-    fn audio_len(&self) -> u64 {
-        self.audio
-            .iter()
-            .flat_map(|a| &a.packets)
-            .map(|p| p.len() as u64)
-            .sum()
-    }
-
-    fn plan(&self) -> Plan {
-        let Some(audio) = &self.audio else {
-            return Plan {
-                video: self.chunks.clone(),
-                audio: Vec::new(),
-                pieces: vec![Piece::Video {
-                    from: 0,
-                    len: self.mdat_len,
-                }],
-            };
+    fn write_front(&mut self, ftyp: &[u8], layout: &Layout, payload: u64) -> Result<()> {
+        let file = self.mdat.get_mut();
+        if layout.front != self.front {
+            shift(file, self.front, payload, layout.front - self.front)?;
+        }
+        let mdat = if layout.wide {
+            let mut header = 1u32.to_be_bytes().to_vec();
+            header.extend_from_slice(b"mdat");
+            header.extend_from_slice(&(payload + WIDE_MDAT_HEADER).to_be_bytes());
+            header
+        } else {
+            let mut header = (payload as u32 + 8).to_be_bytes().to_vec();
+            header.extend_from_slice(b"mdat");
+            header
         };
+        let free = layout.front - (ftyp.len() + layout.moov.len() + mdat.len()) as u64;
+        let mut front = Vec::with_capacity(layout.front as usize);
+        front.extend_from_slice(ftyp);
+        front.extend_from_slice(&layout.moov);
+        front.extend_from_slice(&(free as u32).to_be_bytes());
+        front.extend_from_slice(b"free");
+        front.resize(layout.front as usize - mdat.len(), 0);
+        front.extend_from_slice(&mdat);
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&front)?;
+        Ok(())
+    }
 
-        let slice_ticks = ((INTERLEAVE_SECONDS * f64::from(self.timescale)) as i64).max(1);
-        let mut video: Vec<(f64, Chunk, u64)> = Vec::new();
-        let (mut index, mut tick) = (0usize, 0i64);
-        for chunk in &self.chunks {
-            let end = index + chunk.samples as usize;
-            let (mut start, mut offset, mut bytes, mut samples) = (tick, chunk.offset, 0u64, 0u32);
-            while index < end {
-                bytes += u64::from(self.sizes[index]);
-                tick += i64::from(self.durations[index]);
-                samples += 1;
-                index += 1;
-                if tick - start >= slice_ticks || index == end {
-                    let at = start as f64 / f64::from(self.timescale);
-                    let slice = Chunk {
-                        entry: chunk.entry,
-                        samples,
-                        offset,
-                    };
-                    video.push((at, slice, bytes));
-                    offset += bytes;
-                    (start, bytes, samples) = (tick, 0, 0);
-                }
-            }
-        }
-
-        let slice_frames = (INTERLEAVE_SECONDS * f64::from(audio.sample_rate)) as u64;
-        let mut sound: Vec<(f64, Chunk, usize, usize)> = Vec::new();
-        let (mut first, mut position, mut frames, mut units) = (0usize, 0u64, 0u64, 0u32);
-        for i in 0..audio.packets.len() {
-            frames += u64::from(vrf_encode::AAC_FRAME_SAMPLES);
-            units += 1;
-            if frames >= slice_frames || i + 1 == audio.packets.len() {
-                let at = position.saturating_sub(u64::from(audio.priming)) as f64
-                    / f64::from(audio.sample_rate);
-                let slice = Chunk {
-                    entry: 1,
-                    samples: units,
-                    offset: 0,
-                };
-                sound.push((at, slice, first, i + 1));
-                (first, position, frames, units) = (i + 1, position + frames, 0, 0);
-            }
-        }
-
+    fn plan(&self) -> (Plan, Vec<Run>) {
         let mut plan = Plan {
-            video: Vec::new(),
+            video: self.chunks.clone(),
             audio: Vec::new(),
-            pieces: Vec::new(),
         };
-        let (mut v, mut a, mut offset) = (0usize, 0usize, 0u64);
-        while v < video.len() || a < sound.len() {
-            let video_next = a == sound.len() || (v < video.len() && video[v].0 <= sound[a].0);
-            if video_next {
-                let (_, chunk, len) = &video[v];
-                plan.pieces.push(Piece::Video {
-                    from: chunk.offset,
-                    len: *len,
-                });
-                plan.video.push(Chunk {
-                    offset,
-                    ..chunk.clone()
-                });
-                offset += len;
-                v += 1;
-            } else {
-                let (_, chunk, first, last) = &sound[a];
-                plan.pieces.push(Piece::Audio {
-                    first: *first,
-                    last: *last,
-                });
-                plan.audio.push(Chunk {
-                    offset,
-                    ..chunk.clone()
-                });
-                offset += audio.packets[*first..*last]
-                    .iter()
-                    .map(|p| p.len() as u64)
-                    .sum::<u64>();
-                a += 1;
+        let mut runs = Vec::new();
+        let Some(audio) = &self.audio else {
+            return (plan, runs);
+        };
+        let slot_of = |packet: usize| {
+            let start = packet as u64 * u64::from(vrf_encode::AAC_FRAME_SAMPLES);
+            start * INTERLEAVES_PER_SECOND / u64::from(audio.sample_rate)
+        };
+        let mut appended = self.mdat_len;
+        let mut first = 0;
+        while first < audio.packets.len() {
+            let slot = slot_of(first);
+            let mut last = first + 1;
+            while last < audio.packets.len() && slot_of(last) == slot {
+                last += 1;
             }
+            let bytes: u64 = audio.packets[first..last]
+                .iter()
+                .map(|p| p.len() as u64)
+                .sum();
+            let offset = match self.slots.get(slot as usize) {
+                Some(room) if bytes <= room.capacity => room.offset,
+                _ => {
+                    appended += bytes;
+                    appended - bytes
+                }
+            };
+            plan.audio.push(Chunk {
+                entry: 1,
+                samples: (last - first) as u32,
+                offset,
+            });
+            runs.push(Run { first, last });
+            first = last;
         }
-        plan
+        (plan, runs)
     }
 
     fn close_chunk(&mut self) {
@@ -847,8 +890,25 @@ impl Muxer {
 
 impl Drop for Muxer {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.tmp_path);
+        if !self.finished {
+            let _ = fs::remove_file(&self.part);
+        }
     }
+}
+
+fn shift(file: &mut File, from: u64, len: u64, by: u64) -> io::Result<()> {
+    let mut buffer = vec![0u8; SHIFT_BUFFER_BYTES.min(len) as usize];
+    let mut end = len;
+    while end > 0 {
+        let n = end.min(SHIFT_BUFFER_BYTES);
+        end -= n;
+        let chunk = &mut buffer[..n as usize];
+        file.seek(SeekFrom::Start(from + end))?;
+        file.read_exact(chunk)?;
+        file.seek(SeekFrom::Start(from + end + by))?;
+        file.write_all(chunk)?;
+    }
+    Ok(())
 }
 
 fn chunk_tables(chunks: &[Chunk], wide: bool, base: u64) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1152,24 +1212,33 @@ mod tests {
     #[test]
     fn a_failed_finish_leaves_no_file_under_the_real_name() {
         let dir = std::env::temp_dir().join(format!("vrf-mux-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.mov");
 
-        let mut broken = one_frame_muxer(&path);
-        broken.mdat.flush().unwrap();
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&broken.tmp_path)
-            .unwrap()
-            .set_len(10)
-            .unwrap();
-        assert!(broken.finish().is_err());
-        assert!(!path.exists());
+        fs::create_dir(&path).unwrap();
+        assert!(one_frame_muxer(&path).finish().is_err());
         assert!(!dir.join("out.mov.part").exists());
+        fs::remove_dir(&path).unwrap();
 
         one_frame_muxer(&path).finish().unwrap();
-        assert!(path.exists());
+        assert!(path.is_file());
         assert!(!dir.join("out.mov.part").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_muxer_leaves_the_previous_file_and_no_part() {
+        let dir = std::env::temp_dir().join(format!("vrf-mux-drop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.mov");
+        fs::write(&path, b"previous").unwrap();
+        let muxer = one_frame_muxer(&path);
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        drop(muxer);
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1213,18 +1282,17 @@ mod tests {
             })
             .unwrap();
         muxer.close_chunk();
-        muxer.mdat_len += u64::from(u32::MAX) - u64::from(muxer.sizes[0]);
-        muxer.sizes[0] = u32::MAX;
+        muxer.mdat_len = u64::from(u32::MAX) + 1;
 
         let ftyp = muxer.ftyp();
-        let plan = muxer.plan();
-        let header = muxer.header(&ftyp, &plan);
+        let (plan, _) = muxer.plan();
+        let layout = muxer.layout(&ftyp, &plan, muxer.mdat_len + 63 * 8);
         drop(muxer);
         fs::remove_dir_all(&dir).unwrap();
-        let (wide, moov) = header.unwrap();
+        let layout = layout.unwrap();
 
-        assert!(wide);
-        assert!(moov.windows(4).any(|w| w == b"co64"));
-        assert!(!moov.windows(4).any(|w| w == b"stco"));
+        assert!(layout.wide);
+        assert!(layout.moov.windows(4).any(|w| w == b"co64"));
+        assert!(!layout.moov.windows(4).any(|w| w == b"stco"));
     }
 }

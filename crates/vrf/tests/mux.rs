@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 use anyhow::{Context, Result, ensure};
 use vrf::mux::{AudioTrack, Codec, Colour, Container, Muxer, Sample, StreamConfig};
@@ -513,13 +515,79 @@ fn output_is_faststart() {
     )
     .unwrap();
     let bytes = fs::read(&out).unwrap();
-    assert_eq!(top_level(&bytes), ["ftyp", "moov", "mdat"]);
+    assert_eq!(top_level(&bytes), ["ftyp", "moov", "free", "mdat"]);
 
-    let mdat_payload = bytes.len() - children(&bytes)[2].1.len();
+    let mdat_payload = bytes.len() - children(&bytes)[3].1.len();
     let stco = stbl_box(&bytes, "stco").unwrap();
     assert_eq!(u32_at(stco, 4), 1);
     assert_eq!(u32_at(stco, 8) as usize, mdat_payload);
     assert!(!dir.file("out.mp4.mdat").exists());
+}
+
+#[test]
+fn samples_go_straight_into_the_part_file() {
+    let dir = Dir::new("in-place");
+    let src = dir.file("src.mp4");
+    encode(&src, 30, "30", X264);
+    let (config, samples) = read_chunk(&src, Codec::H264).unwrap();
+    let out = dir.file("out.mp4");
+    let mut muxer = Muxer::create(&out, Container::Mp4, 30).unwrap();
+    muxer.reserve(samples.len() as u64, 1).unwrap();
+    muxer.start_chunk(config).unwrap();
+    for sample in &samples {
+        muxer.write(sample).unwrap();
+    }
+    let mut names: Vec<_> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["out.mp4.part", "src.mp4"]);
+    muxer.finish().unwrap();
+
+    assert!(!dir.file("out.mp4.part").exists());
+    decodes_cleanly(&out);
+    assert_eq!(frame_md5s(&out), frame_md5s(&src));
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn a_moov_longer_than_the_reserve_moves_the_samples_and_keeps_faststart() {
+    let dir = Dir::new("shift");
+    let (config, samples) = av_fixture(&dir, 30);
+    let count = 30 * 60;
+    let long: Vec<Sample> = samples.iter().cycle().take(count).cloned().collect();
+    let long = retimed(&long, 0, 1);
+    let audio = click_track(60);
+
+    let write = |name: &str, reserve: bool| {
+        let out = dir.file(name);
+        let mut muxer = Muxer::create(&out, Container::Mp4, 30).unwrap();
+        if reserve {
+            muxer.reserve(count as u64, 1).unwrap();
+        }
+        muxer.interleave(Arc::new(AtomicU32::new(128_000)));
+        muxer.start_chunk(config.clone()).unwrap();
+        for sample in &long {
+            muxer.write(sample).unwrap();
+        }
+        muxer.set_audio(aac_track(&audio)).unwrap();
+        muxer.finish().unwrap();
+        out
+    };
+    let shifted = write("shifted.mp4", false);
+    let reserved = write("reserved.mp4", true);
+
+    let bytes = fs::read(&shifted).unwrap();
+    assert_eq!(top_level(&bytes), ["ftyp", "moov", "free", "mdat"]);
+    assert!(children(&bytes)[1].1.len() > 8192);
+    assert_eq!(children(&bytes)[2].1.len(), 8);
+    let roomy = fs::read(&reserved).unwrap();
+    assert!(children(&roomy)[2].1.len() > 8);
+    decodes_cleanly(&shifted);
+    assert_eq!(stream(&shifted)["nb_read_frames"], count.to_string());
+    assert_eq!(frame_md5s(&shifted), frame_md5s(&reserved));
+    assert_eq!(decode_f32(&shifted), decode_f32(&reserved));
 }
 
 #[test]
@@ -561,7 +629,7 @@ fn wide_offsets_write_co64_and_a_large_mdat() {
     muxer.finish().unwrap();
 
     let bytes = fs::read(&out).unwrap();
-    assert_eq!(top_level(&bytes), ["ftyp", "moov", "mdat"]);
+    assert_eq!(top_level(&bytes), ["ftyp", "moov", "free", "mdat"]);
     assert!(stbl_box(&bytes, "stco").is_none());
     assert!(stbl_box(&bytes, "co64").is_some());
     assert_eq!(stream(&out)["nb_read_frames"], "30");
@@ -907,6 +975,8 @@ fn mux_with_audio(
     audio: AudioTrack,
 ) -> Result<()> {
     let mut muxer = Muxer::create(out, container, 30)?;
+    muxer.reserve(video.1.len() as u64, 1)?;
+    muxer.interleave(Arc::new(AtomicU32::new(128_000)));
     muxer.start_chunk(video.0)?;
     for sample in &video.1 {
         muxer.write(sample)?;
@@ -1070,6 +1140,22 @@ fn audio_edit_list_skips_exactly_the_priming() {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn worst_lag(file: &Path) -> f64 {
+    let mut packets: Vec<(u64, f64)> = probe(file, &["-show_entries", "packet=pos,pts_time"])
+        .iter()
+        .map(|p| (p["pos"].parse().unwrap(), p["pts_time"].parse().unwrap()))
+        .collect();
+    packets.sort_by_key(|p| p.0);
+    let mut latest = f64::MIN;
+    let mut worst = 0.0f64;
+    for (_, time) in packets {
+        worst = worst.max(latest - time);
+        latest = latest.max(time);
+    }
+    worst
+}
+
+#[cfg(any(target_os = "macos", windows))]
 #[test]
 fn audio_and_video_chunks_alternate_by_time() {
     let dir = Dir::new("interleave");
@@ -1077,19 +1163,85 @@ fn audio_and_video_chunks_alternate_by_time() {
     let out = dir.file("out.mp4");
     mux_with_audio(&out, Container::Mp4, video, aac_track(&click_track(10))).unwrap();
 
-    let mut packets: Vec<(u64, f64)> = probe(&out, &["-show_entries", "packet=pos,pts_time"])
-        .iter()
-        .map(|p| (p["pos"].parse().unwrap(), p["pts_time"].parse().unwrap()))
-        .collect();
-    packets.sort_by_key(|p| p.0);
-    let mut latest = f64::MIN;
-    let mut worst_lag = 0.0f64;
-    for (_, time) in packets {
-        worst_lag = worst_lag.max(latest - time);
-        latest = latest.max(time);
-    }
+    let worst_lag = worst_lag(&out);
     assert!(
         worst_lag < 1.01,
         "a packet sits {worst_lag} s behind the file position"
     );
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn positions(file: &Path, kind: &str) -> Vec<u64> {
+    probe(file, &["-show_entries", "packet=pos,codec_type"])
+        .iter()
+        .filter(|p| p["codec_type"] == kind)
+        .map(|p| p["pos"].parse().unwrap())
+        .collect()
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn audio_that_has_no_room_follows_the_video_and_decodes_the_same() {
+    let dir = Dir::new("no-room");
+    let video = av_fixture(&dir, 150);
+    let audio = aac_track(&click_track(5));
+    let mut decoded = Vec::new();
+    for (name, bit_rate) in [("none.mp4", 0), ("small.mp4", 8), ("enough.mp4", 128_000)] {
+        let out = dir.file(name);
+        let mut muxer = Muxer::create(&out, Container::Mp4, 30).unwrap();
+        muxer.interleave(Arc::new(AtomicU32::new(bit_rate)));
+        muxer.start_chunk(video.0.clone()).unwrap();
+        for sample in &video.1 {
+            muxer.write(sample).unwrap();
+        }
+        muxer.set_audio(audio.clone()).unwrap();
+        muxer.finish().unwrap();
+
+        decodes_cleanly(&out);
+        let last_video = *positions(&out, "video").iter().max().unwrap();
+        let first_audio = *positions(&out, "audio").iter().min().unwrap();
+        assert_eq!(first_audio > last_video, bit_rate < 1000, "{name}");
+        decoded.push((frame_md5s(&out), decode_f32(&out)));
+    }
+    assert!(decoded.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn real_audio_fits_the_room_left_for_its_bit_rate() {
+    let dir = Dir::new("fits");
+    let video = av_fixture(&dir, 300);
+    let mut seed = 1u32;
+    let noise: Vec<f32> = (0..10 * RATE as usize * 2)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+        })
+        .collect();
+    for bit_rate in [192_000, 320_000] {
+        let stream = encode_aac(
+            &noise,
+            vrf_encode::AacConfig {
+                sample_rate: RATE,
+                channels: 2,
+                bit_rate,
+            },
+        )
+        .unwrap();
+        let out = dir.file(&format!("{bit_rate}.mp4"));
+        let mut muxer = Muxer::create(&out, Container::Mp4, 30).unwrap();
+        muxer.interleave(Arc::new(AtomicU32::new(bit_rate)));
+        muxer.start_chunk(video.0.clone()).unwrap();
+        for sample in &video.1 {
+            muxer.write(sample).unwrap();
+        }
+        muxer.set_audio(AudioTrack::from(&stream)).unwrap();
+        muxer.finish().unwrap();
+
+        let lag = worst_lag(&out);
+        assert!(
+            lag < 1.01,
+            "{bit_rate}: a packet sits {lag} s behind the file position"
+        );
+    }
 }

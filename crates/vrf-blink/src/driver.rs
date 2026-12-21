@@ -1,8 +1,8 @@
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,9 @@ pub struct Config {
     /// An estimate of what each frame costs to render, used to claim the slowest fixed ranges
     /// first.
     pub costs: Option<Vec<f64>>,
+    /// The audio track's bits per second, so that the muxer leaves room for it between the video.
+    /// 0 until the render is known to have sound.
+    pub audio_bit_rate: Arc<AtomicU32>,
     pub(crate) ranges: Option<Ranges>,
 }
 
@@ -82,6 +85,7 @@ impl Config {
             colour: ColourSpace::BT709,
             jpeg_capture: false,
             costs: None,
+            audio_bit_rate: Arc::default(),
             ranges: None,
         }
     }
@@ -368,10 +372,10 @@ impl<'w> Pipeline<'w> {
             Codec::ProRes422 => Container::Mov,
             Codec::H264 | Codec::Hevc | Codec::Av1 => Container::Mp4,
         };
-        let sink = Sink::new(
-            Muxer::create(out, container, config.frame_rate.num as u32)?,
-            config.frame_rate.den as u32,
-        );
+        let mut muxer = Muxer::create(out, container, config.frame_rate.num as u32)?;
+        muxer.reserve(config.frames, config.frame_rate.den as u32)?;
+        muxer.interleave(config.audio_bit_rate.clone());
+        let sink = Sink::new(muxer, config.frame_rate.den as u32);
         let Started {
             converting,
             keep,
