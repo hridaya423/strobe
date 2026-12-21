@@ -595,7 +595,11 @@ fn a_render_exits_0_and_leaves_no_helper_and_no_cache() -> Result<()> {
         String::from_utf8_lossy(&output.stdout)
     );
     temp.no_helpers_within(Duration::from_secs(2))?;
-    ensure!(temp.caches()?.is_empty(), "left {:?}", temp.caches()?);
+    ensure!(
+        cfg!(windows) || temp.caches()?.is_empty(),
+        "left {:?}",
+        temp.caches()?
+    );
     ensure!(frames_hash(&out)?.split(',').count() == 30);
     Ok(())
 }
@@ -616,7 +620,11 @@ fn a_failed_render_exits_1_and_leaves_no_helper_and_no_cache() -> Result<()> {
     );
     ensure!(!out.exists(), "a failed render left a file");
     temp.no_helpers_within(Duration::from_secs(2))?;
-    ensure!(temp.caches()?.is_empty(), "left {:?}", temp.caches()?);
+    ensure!(
+        cfg!(windows) || temp.caches()?.is_empty(),
+        "left {:?}",
+        temp.caches()?
+    );
     Ok(())
 }
 
@@ -662,7 +670,11 @@ fn a_cancelled_render_leaves_no_helper_and_the_next_one_removes_its_cache() -> R
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    ensure!(temp.caches()?.is_empty(), "left {:?}", temp.caches()?);
+    ensure!(
+        cfg!(windows) || temp.caches()?.is_empty(),
+        "left {:?}",
+        temp.caches()?
+    );
     Ok(())
 }
 

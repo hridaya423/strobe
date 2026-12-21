@@ -20,14 +20,14 @@ pub fn remove_stale_caches(dir: &Path) {
             .to_str()
             .and_then(|name| name.strip_prefix(CACHE_PREFIX))
             .and_then(|pid| pid.parse::<u32>().ok());
-        if pid.is_some_and(|pid| pid != std::process::id() && !alive(pid)) {
+        if pid.is_some_and(|pid| pid != std::process::id() && !owned(&entry.path(), pid)) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
 
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+fn owned(_: &Path, pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -36,20 +36,30 @@ fn alive(pid: u32) -> bool {
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
+/// Whether the process that made `cache` still runs. Windows soon gives a dead process's id to
+/// another program, which then started after the directory was made.
 #[cfg(windows)]
-fn alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+fn owned(cache: &Path, pid: u32) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, FILETIME, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
     };
-    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-        Ok(handle) => {
-            let running = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
-            let _ = unsafe { CloseHandle(handle) };
-            running
-        }
-        Err(error) => error.code() == ERROR_ACCESS_DENIED.to_hresult(),
-    }
+    let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+    let handle = match unsafe { OpenProcess(access, false, pid) } {
+        Ok(handle) => handle,
+        Err(error) => return error.code() == ERROR_ACCESS_DENIED.to_hresult(),
+    };
+    let running = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+    let mut started = FILETIME::default();
+    let mut unused = [FILETIME::default(); 3];
+    let [exit, kernel, user] = &mut unused;
+    let timed = unsafe { GetProcessTimes(handle, &mut started, exit, kernel, user) }.is_ok();
+    let _ = unsafe { CloseHandle(handle) };
+    let started = u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime);
+    let reused = timed && fs::metadata(cache).is_ok_and(|made| made.creation_time() < started);
+    running && !reused
 }
 
 /// Kills this process's CEF helpers, which are its children that run from the app bundle.
@@ -90,8 +100,7 @@ pub fn kill_helpers() {
     }
 }
 
-/// Kills this process's CEF helpers, which are its children that run this executable, and waits
-/// for them to let go of the cache directory.
+/// Kills this process's CEF helpers, which are its children that run this executable.
 #[cfg(windows)]
 pub fn kill_helpers() {
     use windows::Win32::Foundation::CloseHandle;
@@ -99,9 +108,7 @@ pub fn kill_helpers() {
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
-    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
     let Some(name) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.file_name()?.to_str().map(str::to_lowercase))
@@ -115,25 +122,20 @@ pub fn kill_helpers() {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut helpers = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) };
     while more.is_ok() {
         let length = entry.szExeFile.iter().position(|unit| *unit == 0);
         let exe = String::from_utf16_lossy(&entry.szExeFile[..length.unwrap_or_default()]);
         if entry.th32ParentProcessID == std::process::id() && exe.to_lowercase() == name {
-            let access = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
-            if let Ok(helper) = unsafe { OpenProcess(access, false, entry.th32ProcessID) } {
+            let pid = entry.th32ProcessID;
+            if let Ok(helper) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
                 let _ = unsafe { TerminateProcess(helper, 0) };
-                helpers.push(helper);
+                let _ = unsafe { CloseHandle(helper) };
             }
         }
         more = unsafe { Process32NextW(snapshot, &mut entry) };
     }
     let _ = unsafe { CloseHandle(snapshot) };
-    for helper in helpers {
-        unsafe { WaitForSingleObject(helper, 2000) };
-        let _ = unsafe { CloseHandle(helper) };
-    }
 }
 
 /// Ends the process now, after the standard streams are flushed, running no destructors or
@@ -190,6 +192,28 @@ mod tests {
         }
         running.kill().unwrap();
         running.wait().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_got_the_id_of_a_dead_process_does_not_keep_its_cache() {
+        let dir = std::env::temp_dir().join(format!("vrf-reused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let old = dir.join("old");
+        fs::create_dir_all(&old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut later = std::process::Command::new("cmd")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let cache = dir.join(format!("{CACHE_PREFIX}{}", later.id()));
+        fs::rename(&old, &cache).unwrap();
+        remove_stale_caches(&dir);
+        assert!(!cache.exists());
+        later.kill().unwrap();
+        later.wait().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

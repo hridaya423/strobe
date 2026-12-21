@@ -274,14 +274,17 @@ pub fn run<R: Send + 'static>(work: impl FnOnce(Ui) -> R + Send + 'static) -> R 
 
 /// Like [`run`], for a process that exists for this one piece of work: once `work` returns, the
 /// helper processes are killed and the cache directory removed without CEF's orderly shutdown,
-/// and the process exits with the code `finish` returns. `finish` must not use CEF.
+/// and the process exits with the code `finish` returns. `finish` must not use CEF. On Windows
+/// this process still holds files in the cache directory, so the next start removes it.
 pub fn run_and_exit<R: Send + 'static>(
     work: impl FnOnce(Ui) -> R + Send + 'static,
     finish: impl FnOnce(R) -> i32,
 ) -> ! {
     let (cache, result) = serve(work);
     process::kill_helpers();
-    let _ = std::fs::remove_dir_all(&cache);
+    if cfg!(not(windows)) {
+        let _ = std::fs::remove_dir_all(&cache);
+    }
     process::leave(result.map_or(101, finish))
 }
 
