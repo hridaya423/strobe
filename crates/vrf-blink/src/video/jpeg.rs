@@ -682,6 +682,7 @@ pub fn encode(nv12: &[u8], width: u32, height: u32, bt709: bool, full: bool) -> 
 
 /// [`encode`], with the AVX2 build of the loops if `wide`, which the caller has checked the
 /// processor for.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
 fn encode_with(
     wide: bool,
     nv12: &[u8],
