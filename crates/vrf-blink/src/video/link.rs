@@ -140,6 +140,7 @@ struct Jpeg {
 }
 
 struct Window {
+    wanted: bool,
     from: usize,
     stride: usize,
     pushed: BTreeSet<usize>,
@@ -156,6 +157,7 @@ fn kept(index: usize, k: usize) -> bool {
 impl Window {
     fn new() -> Window {
         Window {
+            wanted: false,
             from: 0,
             stride: 1,
             pushed: BTreeSet::new(),
@@ -167,6 +169,9 @@ impl Window {
     }
 
     fn pick(&mut self, count: usize) -> Option<usize> {
+        if !self.wanted {
+            return None;
+        }
         let ahead = (0..=LOOK_AHEAD)
             .map(|step| self.from + step * self.stride)
             .take_while(|index| *index < count);
@@ -184,6 +189,7 @@ impl Window {
     /// A miss for a frame that is being encoded, or whose push the page has yet to receive, is
     /// answered by that push and does not encode the frame again.
     fn want(&mut self, k: usize, stride: usize, hit: bool) {
+        self.wanted = true;
         self.from = k;
         self.stride = stride;
         if !hit && !self.sent.contains(&k) {
@@ -442,6 +448,14 @@ fn want(pusher: &Pusher, id: u32, playing: &mut Playing, k: usize, hit: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_encoded_before_the_page_wants_a_frame() {
+        let mut window = Window::new();
+        assert_eq!(window.pick(100), None);
+        window.want(40, 1, false);
+        assert_eq!(window.pick(100), Some(40));
+    }
 
     #[test]
     fn a_miss_for_the_frame_being_encoded_does_not_encode_it_again() {
