@@ -470,6 +470,7 @@ fn ceiling(device: &ID3D12Device, width: u32, height: u32, frames: usize) -> Res
             encoder.submit(EncoderFrame::D3d12(frame), pts)?;
             encoder.drain()?;
         }
+        encoder.flush()?;
         rates.push(frames as f64 / started.elapsed().as_secs_f64());
         encoder = D3d12H264Encoder::new(device, &config, 4)?;
         uploader = Uploader::new(device, width, height, encoder.pool().format());
