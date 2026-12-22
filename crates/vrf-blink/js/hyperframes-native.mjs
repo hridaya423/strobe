@@ -81,7 +81,6 @@ export const installNative = ({ chunk, extract, enabled, registry }) => {
     const fpsRatio = helpers.toFps(options.fps);
     const fpsNumber = helpers.fpsToNumber(fpsRatio);
     const total = helpers.extractionFrameCountForDuration(duration, fpsRatio, metadata.isVFR);
-    if (total > Math.round(SEGMENT_SECONDS * fpsNumber)) return null;
     if (!probes.has(videoPath)) probes.set(videoPath, probe(videoPath));
     const facts = probes.get(videoPath);
     const matrixTag = metadata.colorSpace?.colorSpace ?? facts.colorSpace;
@@ -94,6 +93,7 @@ export const installNative = ({ chunk, extract, enabled, registry }) => {
       seek: startTime - offset,
       lead: (metadata.videoStreamLeadSeconds ?? 0) + offset,
       containerStartUs: facts.containerStartUs,
+      ...(total > Math.round(SEGMENT_SECONDS * fpsNumber) ? { segmentFrames: Math.round(SEGMENT_SECONDS * fpsNumber), offset } : {}),
       frameRate: facts.frameRate,
       vfr: metadata.isVFR,
       fps: [fpsRatio.num, fpsRatio.den],
