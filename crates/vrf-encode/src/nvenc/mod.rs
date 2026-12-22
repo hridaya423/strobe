@@ -27,6 +27,7 @@ mod api;
 #[allow(dead_code)]
 mod guid;
 mod pool;
+mod range;
 mod sessions;
 #[allow(dead_code)]
 mod version;
@@ -34,6 +35,7 @@ mod version;
 use api::{Event, Session, zeroed};
 
 pub use pool::{InputPool, POOL_SIZE, PixelFormat, PoolFrame, Ready};
+pub use range::{PooledEncoder, RangeSessions};
 pub use sessions::NvencSessions;
 
 const NVIDIA: u32 = 0x10DE;
@@ -552,6 +554,8 @@ pub struct NvencEncoder {
     packets: Receiver<Packet>,
     collector: Option<JoinHandle<()>>,
     input: Box<nv::NV_ENC_INPUT_RESOURCE_D3D12>,
+    init: nv::NV_ENC_INITIALIZE_PARAMS,
+    settings: Box<nv::NV_ENC_CONFIG>,
     submitted: u64,
     last_pts: Option<Rational>,
     ended: bool,
@@ -568,8 +572,8 @@ impl NvencEncoder {
     }
 
     /// Like [`NvencEncoder::new`], with `pool_size` input textures instead of [`POOL_SIZE`]. The
-    /// output ring keeps its depth: it bounds the frames inside the encoder, not the ones waiting
-    /// for it.
+    /// output ring is never deeper than [`POOL_SIZE`]: it bounds the frames inside the encoder,
+    /// not the ones waiting for it.
     pub fn with_pool_size(
         device: &ID3D12Device,
         config: EncoderConfig,
@@ -618,7 +622,7 @@ impl NvencEncoder {
             options.b_frames
         );
 
-        let mut cfg = configure(&session, &config, &options)?;
+        let mut settings = Box::new(configure(&session, &config, &options)?);
         let mut init: nv::NV_ENC_INITIALIZE_PARAMS = unsafe { zeroed() };
         init.version = version::NV_ENC_INITIALIZE_PARAMS_VER;
         init.encodeGUID = id;
@@ -631,7 +635,7 @@ impl NvencEncoder {
         init.frameRateDen = config.frame_rate.den as u32;
         init.enableEncodeAsync = 0;
         init.enablePTD = 1;
-        init.encodeConfig = &mut cfg;
+        init.encodeConfig = &mut *settings;
         init.maxEncodeWidth = config.width;
         init.maxEncodeHeight = config.height;
         init.tuningInfo = options.tuning.info();
@@ -664,8 +668,9 @@ impl NvencEncoder {
 
         let bytes = if config.ten_bit { 2 } else { 1 };
         let size = (config.width as u64 * config.height as u64 * 3 / 2 * bytes).max(1 << 20);
-        let mut outputs = Vec::with_capacity(POOL_SIZE);
-        for _ in 0..POOL_SIZE {
+        let depth = pool_size.min(POOL_SIZE);
+        let mut outputs = Vec::with_capacity(depth);
+        for _ in 0..depth {
             let mut resource: Option<ID3D12Resource> = None;
             unsafe {
                 device.CreateCommittedResource(
@@ -762,6 +767,8 @@ impl NvencEncoder {
             packets,
             collector: Some(collector),
             input,
+            init,
+            settings,
             submitted: 0,
             last_pts: None,
             ended: false,
@@ -791,6 +798,28 @@ impl NvencEncoder {
 }
 
 impl NvencEncoder {
+    /// Forgets the frames submitted so far: the next one is an IDR frame, and rate control starts
+    /// over, so what follows is encoded as it would be in a new session.
+    pub fn restart(&mut self) -> Result<()> {
+        if self.submitted == 0 {
+            return Ok(());
+        }
+        let mut params: nv::NV_ENC_RECONFIGURE_PARAMS = unsafe { zeroed() };
+        params.version = version::NV_ENC_RECONFIGURE_PARAMS_VER;
+        self.init.encodeConfig = &mut *self.settings;
+        params.reInitEncodeParams = self.init;
+        params.set_resetEncoder(1);
+        params.set_forceIDR(1);
+        let session = &self.shared.session;
+        let _guard = session.guard();
+        session.check(
+            unsafe {
+                (session.functions.nvEncReconfigureEncoder.unwrap())(session.handle, &mut params)
+            },
+            "restarting the encoder",
+        )
+    }
+
     /// Submits a frame, as an IDR frame if `keyframe` is set.
     pub fn submit_keyframe(
         &mut self,

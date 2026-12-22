@@ -487,7 +487,12 @@ impl View {
         };
         loaded
             .recv_timeout(LOAD_TIMEOUT)
-            .context("the page did not finish loading")?;
+            .with_context(|| {
+                format!(
+                    "the page did not finish loading in {} s; a slow or busy disk under strobe's CEF files or the project can cause this",
+                    LOAD_TIMEOUT.as_secs()
+                )
+            })?;
         if view.ticking {
             view.evaluate(
                 "document.readyState === 'complete' || new Promise((resolve) => addEventListener('load', () => resolve(true), { once: true }))",

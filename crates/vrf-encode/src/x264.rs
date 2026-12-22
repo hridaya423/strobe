@@ -22,6 +22,7 @@ const PARAM_CSP: usize = 36;
 const PARAM_LOG_LEVEL: usize = 528;
 const LOG_NONE: i32 = -1;
 
+#[derive(Clone)]
 #[repr(C, align(16))]
 struct Param([u8; PARAM_BYTES]);
 
@@ -135,6 +136,7 @@ pub fn available() -> Result<()> {
 pub struct X264Encoder {
     api: Api,
     handle: *mut c_void,
+    param: Box<Param>,
     config: EncoderConfig,
     record: AvcRecord,
     packets: Vec<Packet>,
@@ -142,6 +144,12 @@ pub struct X264Encoder {
 
 // A libx264 handle may move between threads as long as one thread uses it at a time.
 unsafe impl Send for X264Encoder {}
+
+fn open(api: &Api, param: &Param) -> Result<*mut c_void> {
+    let handle = unsafe { (api.encoder_open)(&mut param.clone()) };
+    ensure!(!handle.is_null(), "x264_encoder_open failed");
+    Ok(handle)
+}
 
 fn headers(api: &Api, handle: *mut c_void) -> Result<AvcRecord> {
     let (mut nals, mut count) = (null_mut(), 0);
@@ -239,8 +247,7 @@ impl X264Encoder {
             unsafe { (api.param_apply_profile)(&mut param, profile.as_ptr()) } == 0,
             "libx264 rejected the high profile"
         );
-        let handle = unsafe { (api.encoder_open)(&mut param) };
-        ensure!(!handle.is_null(), "x264_encoder_open failed");
+        let handle = open(&api, &param)?;
         let record = match headers(&api, handle) {
             Ok(record) => record,
             Err(error) => {
@@ -251,10 +258,20 @@ impl X264Encoder {
         Ok(X264Encoder {
             api,
             handle,
+            param: Box::new(param),
             config,
             record,
             packets: Vec::new(),
         })
+    }
+
+    /// Replaces the encoder after a flush, which ends a libx264 stream, so that it takes frames
+    /// again. The next one must start a GOP.
+    pub fn restart(&mut self) -> Result<()> {
+        let handle = open(&self.api, &self.param)?;
+        unsafe { (self.api.encoder_close)(self.handle) };
+        self.handle = handle;
+        Ok(())
     }
 
     fn index(&self, pts: Rational) -> Result<i64> {

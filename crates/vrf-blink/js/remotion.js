@@ -25,8 +25,54 @@ globalThis.process.env.NODE_ENV = 'production';
   const nativeNow = performance.now.bind(performance);
   const PUMP_MS = 4;
 
+  let seekingFrame = null;
+  let compositionFps = null;
+  const frameStreams = new Map();
+
+  const withSignal = (promise, signal) =>
+    signal
+      ? new Promise((resolve, reject) => {
+          const abort = () => reject(new DOMException('The user aborted a request.', 'AbortError'));
+          if (signal.aborted) return abort();
+          signal.addEventListener('abort', abort, { once: true });
+          promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+        })
+      : promise;
+
   if (config.serveUrl || config.nativeVideo) {
     const nativeFetch = globalThis.fetch.bind(globalThis);
+    const preload = (target) =>
+      nativeFetch(target, { cache: 'no-store' })
+        .then(async (response) =>
+          response.status === 200 ? new Response(await response.blob(), { status: 200, statusText: response.statusText, headers: response.headers }) : null,
+        )
+        .catch(() => null);
+    const fetchFrame = (url, time, init) => {
+      const target = url.toString();
+      const stemUrl = new URL(target);
+      stemUrl.searchParams.delete('time');
+      const stem = stemUrl.toString();
+      const last = frameStreams.get(stem);
+      const media = compositionFps === null ? NaN : time * compositionFps;
+      const exact = Math.abs(media - Math.round(media)) < 1e-6;
+      const next = { frame: seekingFrame, media: exact ? Math.round(media) : null, shared: last !== undefined && last.frame === seekingFrame, target: null, preloaded: null };
+      frameStreams.set(stem, next);
+      const ahead = last?.target === target ? last.preloaded : null;
+      const response = ahead ? withSignal(ahead.then((preloaded) => preloaded ?? nativeFetch(target, init)), init?.signal) : nativeFetch(target, init);
+      if (exact && last && !last.shared && last.frame === seekingFrame - 1 && last.media !== null) {
+        const nextUrl = new URL(target);
+        nextUrl.searchParams.set('time', String(Math.max(0, (2 * next.media - last.media) / compositionFps)));
+        response.then(
+          () => {
+            if (next.shared || frameStreams.get(stem) !== next) return;
+            next.target = nextUrl.toString();
+            next.preloaded = preload(next.target);
+          },
+          () => {},
+        );
+      }
+      return response;
+    };
     const proxy = /^http:\/\/localhost:\d+\/proxy\?/;
     globalThis.fetch = async (input, init) => {
       if (typeof input === 'string' && proxy.test(input)) {
@@ -44,7 +90,7 @@ globalThis.process.env.NODE_ENV = 'production';
         }
         const src = url.searchParams.get('src');
         if (src?.startsWith(`${location.origin}/`)) url.searchParams.set('src', serveUrl + src.slice(location.origin.length));
-        input = url.toString();
+        return fetchFrame(url, time, init);
       }
       return nativeFetch(input, init);
     };
@@ -192,8 +238,6 @@ globalThis.process.env.NODE_ENV = 'production';
     }
   };
 
-  let compositionFps = null;
-
   let resolved = null;
   let resolving = null;
 
@@ -265,6 +309,8 @@ globalThis.process.env.NODE_ENV = 'production';
   const pendingImages = () => [...document.images].filter((img) => !img.complete);
 
   const barrier = async (frame, attempt) => {
+    seekingFrame = frame;
+    for (const [stem, stream] of frameStreams) if (stream.frame !== frame - 1) frameStreams.delete(stem);
     await waitReady(null);
     advanceClock((frame * 1000) / compositionFps);
     window.remotion_setFrame(frame, compositionId, attempt);

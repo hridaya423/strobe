@@ -508,15 +508,25 @@ fn needs_software_webgl(error: &anyhow::Error) -> bool {
     !vrf_blink::software_webgl() && format!("{error:#}").contains(remotion::NEEDS_SOFTWARE_WEBGL)
 }
 
-fn render_again_with_software_webgl() -> Result<()> {
+fn render_again_with_software_webgl() -> Result<i32> {
     let status = std::process::Command::new(std::env::current_exe()?)
         .args(std::env::args_os().skip(1))
         .env(SOFTWARE_WEBGL, "1")
         .status()?;
-    std::process::exit(status.code().unwrap_or(1));
+    Ok(status.code().unwrap_or(1))
 }
 
-fn run_render(args: RenderArgs, cpu_raster: bool, command_start: SystemTime) -> Result<()> {
+fn exit_code(outcome: Result<i32>) -> u8 {
+    match outcome {
+        Ok(code) => code as u8,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            1
+        }
+    }
+}
+
+fn run_render(args: RenderArgs, cpu_raster: bool, command_start: SystemTime) -> Result<i32> {
     args.check_framework_flags()?;
     let remote = if args.no_daemon || std::env::var_os("VRF_NO_DAEMON").is_some() {
         None
@@ -528,24 +538,25 @@ fn run_render(args: RenderArgs, cpu_raster: bool, command_start: SystemTime) -> 
             remote => remote?,
         }
     };
-    let report = match remote {
-        Some(report) => report,
-        None => {
-            unsafe { std::env::set_var("VRF_NO_DAEMON", "1") };
-            let outcome = vrf_blink::run({
-                let args = args.clone();
-                move |ui| render_local(&ui, &args, command_start)
-            });
-            match outcome {
-                Err(error) if needs_software_webgl(&error) => {
-                    return render_again_with_software_webgl();
-                }
-                outcome => outcome?,
-            }
-        }
+    if let Some(report) = remote {
+        print_report(&report, &args);
+        return Ok(0);
+    }
+    unsafe { std::env::set_var("VRF_NO_DAEMON", "1") };
+    let work = {
+        let args = args.clone();
+        move |ui| render_local(&ui, &args, command_start)
     };
-    print_report(&report, &args);
-    Ok(())
+    vrf_blink::run_and_exit(work, move |outcome| {
+        exit_code(match outcome {
+            Err(error) if needs_software_webgl(&error) => render_again_with_software_webgl(),
+            outcome => outcome.map(|report| {
+                print_report(&report, &args);
+                0
+            }),
+        })
+        .into()
+    })
 }
 
 fn main() -> ExitCode {
@@ -554,7 +565,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let command_start = command_start();
-    let outcome = match Cli::parse().command {
+    let outcome: Result<i32> = match Cli::parse().command {
         Command::Render(args) => {
             let cpu_raster = args.cpu_raster();
             vrf_blink::set_cpu_raster(cpu_raster);
@@ -563,7 +574,7 @@ fn main() -> ExitCode {
             );
             run_render(args, cpu_raster, command_start)
         }
-        Command::Daemon(args) if args.stop => stop_daemons(),
+        Command::Daemon(args) if args.stop => stop_daemons().map(|()| 0),
         Command::Daemon(args) => {
             vrf_blink::set_software_webgl(std::env::var_os(SOFTWARE_WEBGL).is_some());
             let cpu_raster = args.mode == ModeArg::Reference;
@@ -574,16 +585,10 @@ fn main() -> ExitCode {
                 cpu_raster,
                 projects: args.projects,
             };
-            vrf_blink::run(move |ui| daemon::serve(&ui, &config))
+            vrf_blink::run(move |ui| daemon::serve(&ui, &config)).map(|()| 0)
         }
     };
-    match outcome {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error:#}");
-            ExitCode::FAILURE
-        }
-    }
+    ExitCode::from(exit_code(outcome))
 }
 
 #[cfg(test)]

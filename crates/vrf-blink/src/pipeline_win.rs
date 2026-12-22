@@ -11,11 +11,13 @@ use vrf::mux::Muxer;
 use vrf::sched::Consumer;
 use vrf::sink::Sink;
 use vrf_encode::d3d12ve::D3d12H264Encoder;
-use vrf_encode::nvenc::{InputPool, NvencEncoder, NvencSessions, Options, PoolFrame};
+use vrf_encode::nvenc::{
+    InputPool, NvencEncoder, NvencSessions, Options, PoolFrame, PooledEncoder, RangeSessions,
+};
 use vrf_encode::{Codec, ColourSpace, Encoder};
 
 use crate::Paint;
-use crate::driver::{Config, submit_loop};
+use crate::driver::{Config, Ranges, submit_loop};
 use crate::win;
 
 pub const POOL_MARGIN: usize = 32;
@@ -69,6 +71,8 @@ pub struct Started {
     pub converting: Converting,
     pub keep: Keep,
     pub submit: Submit,
+    /// Views the encoder has a session for.
+    pub views: usize,
 }
 
 pub fn start(
@@ -80,6 +84,9 @@ pub fn start(
     let encoder_config = config.encoder_config();
     let options = Options::from(encoder_config.quality);
     let device = warm.gpu.d3d12_device()?;
+    if let Some(ranges) = config.ranges {
+        return start_ranges(config, ranges, warm, consumer, sink);
+    }
     let pool_size = config.window + POOL_MARGIN;
     let frame_rate = config.frame_rate;
     let chunk = chunk_frames(config.width, config.height);
@@ -120,6 +127,71 @@ pub fn start(
         converting,
         keep: (),
         submit,
+        views: usize::MAX,
+    })
+}
+
+/// Opens a session for every view. A driver that allows fewer still renders, with fewer views.
+fn start_ranges(
+    config: &Config,
+    ranges: Ranges,
+    warm: &Warm,
+    consumer: Consumer<Frame>,
+    sink: Sink,
+) -> Result<Started> {
+    let encoder_config = config.encoder_config();
+    let options = Options::from(encoder_config.quality);
+    let device = warm.gpu.d3d12_device()?;
+    let pool_size = config.window / ranges.views;
+    let nvenc = open_sessions(ranges.views, || {
+        NvencEncoder::with_pool_size(&device, encoder_config.clone(), options, pool_size)
+    });
+    match nvenc {
+        Ok(encoders) => ranged(config, ranges, warm, encoders, consumer, sink),
+        Err(nvenc) if encoder_config.codec == Codec::H264 => {
+            let encoders = open_sessions(ranges.views, || {
+                D3d12H264Encoder::new(&device, &encoder_config, pool_size)
+            })
+            .with_context(|| {
+                format!("NVENC cannot open ({nvenc:#}) and neither can D3D12 Video Encode")
+            })?;
+            ranged(config, ranges, warm, encoders, consumer, sink)
+        }
+        Err(nvenc) => Err(nvenc
+            .context("NVENC cannot open, and the D3D12 Video Encode fallback encodes H.264 only")),
+    }
+}
+
+fn open_sessions<E>(views: usize, open: impl Fn() -> Result<E>) -> Result<Vec<E>> {
+    let mut encoders = vec![open()?];
+    encoders.extend((1..views).map_while(|_| open().ok()));
+    Ok(encoders)
+}
+
+fn ranged<E: PooledEncoder + Send + 'static>(
+    config: &Config,
+    ranges: Ranges,
+    warm: &Warm,
+    encoders: Vec<E>,
+    consumer: Consumer<Frame>,
+    sink: Sink,
+) -> Result<Started> {
+    let views = encoders.len();
+    let encoder = RangeSessions::new(encoders, ranges.frames, config.frame_rate)?;
+    let mut converting = Converting::new(
+        warm.gpu.clone(),
+        warm.converter.clone(),
+        encoder.pools(),
+        0,
+        config.chroma(),
+    )?;
+    converting.view = Some(0);
+    let frame_rate = config.frame_rate;
+    Ok(Started {
+        converting,
+        keep: (),
+        submit: thread::spawn(move || submit_loop(encoder, consumer, sink, frame_rate)),
+        views,
     })
 }
 
@@ -149,17 +221,20 @@ pub struct ConvertingSpec {
     pools: Vec<InputPool>,
     chunk_frames: u64,
     chroma: Chroma,
+    view: Option<usize>,
 }
 
 impl ConvertingSpec {
     pub fn open(self) -> Result<Converting> {
-        Converting::new(
+        let mut converting = Converting::new(
             self.gpu,
             self.converter,
             self.pools,
             self.chunk_frames,
             self.chroma,
-        )
+        )?;
+        converting.view = self.view;
+        Ok(converting)
     }
 }
 
@@ -170,6 +245,7 @@ pub struct Converting {
     pools: Vec<InputPool>,
     chunk_frames: u64,
     chroma: Chroma,
+    view: Option<usize>,
 }
 
 impl Converting {
@@ -188,16 +264,18 @@ impl Converting {
             pools,
             chunk_frames,
             chroma,
+            view: None,
         })
     }
 
-    pub fn spec(&self) -> ConvertingSpec {
+    pub fn spec(&self, view: usize) -> ConvertingSpec {
         ConvertingSpec {
             gpu: self.gpu.clone(),
             converter: self.converter.clone(),
             pools: self.pools.clone(),
             chunk_frames: self.chunk_frames,
             chroma: self.chroma,
+            view: self.view.map(|_| view),
         }
     }
 
@@ -209,7 +287,9 @@ impl Converting {
         let source = self
             .converter
             .source(&texture.create_view(&Default::default()));
-        let session = NvencSessions::session_of(index, self.chunk_frames, self.pools.len());
+        let session = self.view.unwrap_or_else(|| {
+            NvencSessions::session_of(index, self.chunk_frames, self.pools.len())
+        });
         let frame = self.pools[session].acquire();
         let planes = PoolTarget::new(&self.gpu, &self.converter, &frame)?;
         let mut commands = self.gpu.device.create_command_encoder(&Default::default());

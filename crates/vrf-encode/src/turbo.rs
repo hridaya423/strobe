@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -32,7 +32,8 @@ const ARRIVAL_WINDOW: Duration = Duration::from_millis(500);
 pub struct TurboOptions {
     /// Frames per closed GOP. Each chunk starts with an IDR frame and goes whole to one lane.
     pub chunk_frames: u32,
-    /// Threads for the libx264 lane; 0 lets libx264 choose. Leave cores for the renderer.
+    /// Threads for the libx264 lane; 0 lets libx264 choose, which is one and a half for each core,
+    /// shared out when there are several encoders. Leave cores for the renderer.
     pub x264_threads: u32,
     /// Adds the libx264 lane (H.264 only).
     pub cpu_lane: bool,
@@ -40,6 +41,17 @@ pub struct TurboOptions {
     pub vt_sessions: Option<usize>,
     /// Frames the VideoToolbox lane must have waiting before the CPU lane gets a chunk.
     pub vt_headroom: usize,
+    /// Set when frames arrive as several runs at once instead of in order.
+    pub runs: Option<Runs>,
+}
+
+/// A timeline of `total` frames cut into runs of `frames`, the last one shorter, of which up to
+/// `parallel` arrive at the same time. Each run arrives in its own order, whatever the others do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Runs {
+    pub total: u64,
+    pub frames: u64,
+    pub parallel: usize,
 }
 
 impl TurboOptions {
@@ -62,6 +74,7 @@ impl Default for TurboOptions {
             cpu_lane: true,
             vt_sessions: None,
             vt_headroom: VT_HEADROOM,
+            runs: None,
         }
     }
 }
@@ -107,6 +120,19 @@ impl LaneEncoder {
         }
     }
 
+    /// The packets of the chunk that just ended. libx264 holds dozens of frames until more come,
+    /// and the next chunk may go to another lane. VideoToolbox holds only a few.
+    fn release(&mut self) -> Result<Vec<Packet>> {
+        match self {
+            LaneEncoder::VideoToolbox(_) => Ok(Vec::new()),
+            LaneEncoder::X264(e) => {
+                let packets = e.flush()?;
+                e.restart()?;
+                Ok(packets)
+            }
+        }
+    }
+
     fn stream_info(&self) -> Result<StreamInfo> {
         match self {
             LaneEncoder::VideoToolbox(e) => e.stream_info(),
@@ -120,6 +146,7 @@ enum Job {
         buffer: PoolBuffer,
         pts: Rational,
         keyframe: bool,
+        ends_chunk: bool,
     },
     Flush(Sender<()>),
 }
@@ -196,48 +223,103 @@ struct Counters {
     done: AtomicU64,
 }
 
+/// Runs reach a lane in any order, but its encoder wants times that increase. It gets the frames
+/// numbered as they come, and each packet gets its frame's own time back.
+struct Renumber {
+    frame_duration: Rational,
+    submitted: i64,
+    waiting: VecDeque<Rational>,
+}
+
+impl Renumber {
+    fn new(frame_rate: Rational) -> Renumber {
+        Renumber {
+            frame_duration: Rational::new(frame_rate.den, frame_rate.num),
+            submitted: 0,
+            waiting: VecDeque::new(),
+        }
+    }
+
+    fn enter(&mut self, pts: Rational) -> Rational {
+        self.waiting.push_back(pts);
+        let time = Rational::new(
+            self.submitted * self.frame_duration.num,
+            self.frame_duration.den,
+        );
+        self.submitted += 1;
+        time
+    }
+
+    fn leave(&mut self, packets: &mut [Packet]) {
+        for packet in packets {
+            if let Some(pts) = self.waiting.pop_front() {
+                (packet.pts, packet.dts) = (pts, pts);
+            }
+        }
+    }
+}
+
 fn run_lane(
     mut encoder: LaneEncoder,
     jobs: Receiver<Job>,
     shared: Arc<Shared>,
     counters: Arc<Counters>,
+    mut renumber: Option<Renumber>,
 ) {
-    let output = |encoder: &LaneEncoder, packets: Vec<Packet>| {
-        if packets.is_empty() {
-            return;
-        }
-        if matches!(encoder, LaneEncoder::VideoToolbox(_))
-            && shared.video_toolbox_config.get().is_none()
-            && let Ok(info) = encoder.stream_info()
-        {
-            let _ = shared.video_toolbox_config.set(info.config);
-        }
-        counters.backlog.fetch_sub(packets.len(), Ordering::SeqCst);
-        counters
-            .done
-            .fetch_add(packets.len() as u64, Ordering::SeqCst);
-        shared.push(packets);
-    };
+    let output =
+        |encoder: &LaneEncoder, renumber: &mut Option<Renumber>, mut packets: Vec<Packet>| {
+            if packets.is_empty() {
+                return;
+            }
+            if let Some(renumber) = renumber {
+                renumber.leave(&mut packets);
+            }
+            if matches!(encoder, LaneEncoder::VideoToolbox(_))
+                && shared.video_toolbox_config.get().is_none()
+                && let Ok(info) = encoder.stream_info()
+            {
+                let _ = shared.video_toolbox_config.set(info.config);
+            }
+            counters.backlog.fetch_sub(packets.len(), Ordering::SeqCst);
+            counters
+                .done
+                .fetch_add(packets.len() as u64, Ordering::SeqCst);
+            shared.push(packets);
+        };
     let fail = |error: anyhow::Error| shared.fail(format!("{error:#}"));
     let _guard = LaneGuard(&shared);
-    for job in jobs {
+    let mut next = None;
+    while let Some(job) = next.take().or_else(|| jobs.recv().ok()) {
         match job {
             Job::Frame {
                 buffer,
                 pts,
                 keyframe,
+                ends_chunk,
             } => {
+                let pts = renumber
+                    .as_mut()
+                    .map_or(pts, |renumber| renumber.enter(pts));
                 let result = encoder
                     .submit(EncoderFrame::PixelBuffer(buffer), pts, keyframe)
                     .and_then(|()| encoder.drain());
                 match result {
-                    Ok(packets) => output(&encoder, packets),
+                    Ok(packets) => output(&encoder, &mut renumber, packets),
                     Err(error) => fail(error),
+                }
+                if ends_chunk {
+                    next = jobs.try_recv().ok();
+                    if next.is_none() {
+                        match encoder.release() {
+                            Ok(packets) => output(&encoder, &mut renumber, packets),
+                            Err(error) => fail(error),
+                        }
+                    }
                 }
             }
             Job::Flush(done) => {
                 match encoder.flush() {
-                    Ok(packets) => output(&encoder, packets),
+                    Ok(packets) => output(&encoder, &mut renumber, packets),
                     Err(error) => fail(error),
                 }
                 let _ = done.send(());
@@ -249,9 +331,12 @@ fn run_lane(
 const RATE_WINDOW: Duration = Duration::from_millis(250);
 
 /// A lane's throughput in frames per second while it has work, from windows of at least
-/// `RATE_WINDOW` of busy time.
+/// `RATE_WINDOW` of busy time. A window in which fewer than `depth` frames were waiting shows how
+/// fast frames came, not how fast the lane is, so it can raise the rate but not lower it.
 struct Meter {
     rate: f64,
+    depth: usize,
+    starved: bool,
     measured: bool,
     sampled_at: Instant,
     backlog: usize,
@@ -261,9 +346,11 @@ struct Meter {
 }
 
 impl Meter {
-    fn new(prior: f64) -> Meter {
+    fn new(prior: f64, depth: usize) -> Meter {
         Meter {
             rate: prior,
+            depth,
+            starved: false,
             measured: false,
             sampled_at: Instant::now(),
             backlog: 0,
@@ -273,24 +360,26 @@ impl Meter {
         }
     }
 
-    fn sample(&mut self, counters: &Counters) {
-        let now = Instant::now();
-        let backlog = counters.backlog.load(Ordering::SeqCst);
-        let done = counters.done.load(Ordering::SeqCst);
+    fn sample(&mut self, now: Instant, backlog: usize, done: u64) {
         if self.backlog > 0 || backlog > 0 {
             self.window_busy += now - self.sampled_at;
         }
+        self.starved |= backlog < self.depth;
         self.window_done += done - self.done;
         (self.sampled_at, self.backlog, self.done) = (now, backlog, done);
         if self.window_busy >= RATE_WINDOW {
             let window = self.window_done as f64 / self.window_busy.as_secs_f64();
-            self.rate = if self.measured {
-                (self.rate + window) / 2.0
+            if self.starved {
+                self.rate = self.rate.max(window);
             } else {
-                window
-            };
-            self.measured = true;
-            (self.window_done, self.window_busy) = (0, Duration::ZERO);
+                self.rate = if self.measured {
+                    (self.rate + window) / 2.0
+                } else {
+                    window
+                };
+                self.measured = true;
+            }
+            (self.window_done, self.window_busy, self.starved) = (0, Duration::ZERO, false);
         }
     }
 }
@@ -336,6 +425,22 @@ struct Lane {
     frames: u64,
 }
 
+impl Lane {
+    fn backlog(&self) -> usize {
+        self.counters.backlog.load(Ordering::SeqCst)
+    }
+
+    fn done(&self) -> u64 {
+        self.counters.done.load(Ordering::SeqCst)
+    }
+}
+
+/// The frame a run continues with and the lane its current chunk went to.
+struct Open {
+    next: u64,
+    lane: usize,
+}
+
 /// An H.264 or HEVC encoder that splits the timeline into closed-GOP chunks and runs them on
 /// several encoders at once: VideoToolbox sessions (as many as the machine recommends) and, for
 /// H.264, a libx264 lane on the CPU.
@@ -347,6 +452,12 @@ struct Lane {
 /// below the media engine's rate. A renderer that is slower than the media engine therefore
 /// never touches the CPU lane. Lanes buffer whole chunks, so
 /// [`TurboEncoder::pool`] is larger than a single encoder's.
+///
+/// With [`TurboOptions::runs`] the frames of several runs arrive interleaved. There is then a
+/// VideoToolbox session and a libx264 encoder for every run in progress, which share the media
+/// engine and the CPU, and a lane takes no chunk while it is inside another run's. Chunks count
+/// from the start of their run, so where the IDR frames are does not depend on how the runs were
+/// interleaved.
 ///
 /// Packets leave in presentation order with `dts` equal to `pts`, and the stream parameters are
 /// one `avcC` that holds the SPS and PPS of every lane, so the file has one sample entry and the
@@ -361,12 +472,20 @@ pub struct TurboEncoder {
     first: Option<u64>,
     started: Option<Instant>,
     submitted: u64,
-    current: usize,
+    open: Vec<Open>,
+    engine: Meter,
+    cpu: Meter,
     x264_record: Option<AvcRecord>,
     merged_config: OnceLock<Vec<u8>>,
 }
 
-fn spawn(kind: LaneKind, encoder: LaneEncoder, shared: &Arc<Shared>, prior: f64) -> Lane {
+fn spawn(
+    kind: LaneKind,
+    encoder: LaneEncoder,
+    shared: &Arc<Shared>,
+    prior: f64,
+    renumber: Option<Renumber>,
+) -> Lane {
     let (jobs, receiver) = channel();
     let counters = Arc::new(Counters {
         backlog: AtomicUsize::new(0),
@@ -376,14 +495,14 @@ fn spawn(kind: LaneKind, encoder: LaneEncoder, shared: &Arc<Shared>, prior: f64)
         .name(format!("turbo-{kind:?}"))
         .spawn({
             let (shared, counters) = (shared.clone(), counters.clone());
-            move || run_lane(encoder, receiver, shared, counters)
+            move || run_lane(encoder, receiver, shared, counters, renumber)
         })
         .expect("spawning a lane thread");
     Lane {
         kind,
         jobs: Some(jobs),
         counters,
-        meter: Meter::new(prior),
+        meter: Meter::new(prior, 0),
         thread: Some(thread),
         chunks: 0,
         frames: 0,
@@ -397,9 +516,13 @@ impl TurboEncoder {
     }
 
     /// Buffers the lanes hold beyond what the renderer keeps in flight: a chunk for every
-    /// VideoToolbox session after the first, and two for the CPU lane.
+    /// VideoToolbox session after the first, and two for the CPU lane. The sessions of
+    /// [`TurboOptions::runs`] take frames as they arrive and hold no chunks.
     pub fn lane_buffers(config: &EncoderConfig, options: &TurboOptions) -> Result<usize> {
         let cpu_lane = options.cpu_lane && config.codec == Codec::H264;
+        if options.runs.is_some() {
+            return Ok(options.chunk_frames as usize * if cpu_lane { 2 } else { 0 });
+        }
         let sessions = match options.vt_sessions {
             Some(sessions) => sessions,
             None => capabilities(config.codec)?.parallelization_limit,
@@ -433,17 +556,25 @@ impl TurboEncoder {
         pool: PixelPool,
     ) -> Result<TurboEncoder> {
         ensure!(
-            matches!(config.codec, Codec::H264 | Codec::Hevc),
+            matches!(config.codec, Codec::H264 | Codec::Hevc) || options.runs.is_some(),
             "turbo mode chunks H.264 and HEVC; {:?} has its own engine",
             config.codec
         );
         ensure!(options.chunk_frames > 0, "chunks need at least one frame");
         let cpu_lane = options.cpu_lane && config.codec == Codec::H264;
-        let sessions = match options.vt_sessions {
-            Some(sessions) => sessions,
-            None => capabilities(config.codec)?.parallelization_limit,
+        let sessions = match (options.runs, options.vt_sessions) {
+            (Some(runs), _) => runs.parallel,
+            (None, Some(sessions)) => sessions,
+            (None, None) => capabilities(config.codec)?.parallelization_limit,
         };
         ensure!(sessions > 0, "turbo mode needs a VideoToolbox session");
+        ensure!(
+            options.runs.is_none_or(|runs| runs.frames > 0),
+            "runs need at least one frame"
+        );
+        let session_limit = options.runs.map(|_| sessions).or(options.vt_sessions);
+        let engines = capabilities(config.codec).map_or(1, |known| known.parallelization_limit);
+        let renumber = || options.runs.map(|_| Renumber::new(config.frame_rate));
         let shared = Arc::new(Shared {
             frame_rate: config.frame_rate,
             ordered: Mutex::new(Ordered {
@@ -461,26 +592,38 @@ impl TurboEncoder {
         for _ in 0..sessions {
             let mut lane_config = config.clone();
             lane_config.keyframe_interval = options.chunk_frames;
-            let encoder =
-                VideoToolboxEncoder::with_pool(lane_config, pool.clone(), options.vt_sessions)?;
+            let encoder = VideoToolboxEncoder::with_pool(lane_config, pool.clone(), session_limit)?;
             lanes.push(spawn(
                 LaneKind::VideoToolbox,
                 LaneEncoder::VideoToolbox(Box::new(encoder)),
                 &shared,
                 video_toolbox_prior,
+                renumber(),
             ));
         }
         let mut x264_record = None;
-        if cpu_lane {
+        let cpu_lanes = match options.runs {
+            _ if !cpu_lane => 0,
+            Some(runs) => runs.parallel,
+            None => 1,
+        };
+        let threads = match (options.x264_threads, thread::available_parallelism()) {
+            (0, Ok(cores)) if cpu_lanes > 1 => {
+                (cores.get() * 3 / 2).div_ceil(cpu_lanes).max(2) as u32
+            }
+            (threads, _) => threads,
+        };
+        for _ in 0..cpu_lanes {
             let mut lane_config = config.clone();
             lane_config.keyframe_interval = options.chunk_frames;
-            let encoder = X264Encoder::new(lane_config, options.x264_threads)?;
+            let encoder = X264Encoder::new(lane_config, threads)?;
             x264_record = Some(AvcRecord::parse(&encoder.stream_info()?.config)?);
             lanes.push(spawn(
                 LaneKind::X264,
                 LaneEncoder::X264(Box::new(encoder)),
                 &shared,
                 video_toolbox_prior * X264_PRIOR_SHARE,
+                renumber(),
             ));
         }
         Ok(TurboEncoder {
@@ -492,7 +635,9 @@ impl TurboEncoder {
             first: None,
             started: None,
             submitted: 0,
-            current: 0,
+            open: Vec::new(),
+            engine: Meter::new(video_toolbox_prior * engines as f64, VT_HEADROOM),
+            cpu: Meter::new(video_toolbox_prior * X264_PRIOR_SHARE, VT_HEADROOM),
             x264_record,
             merged_config: OnceLock::new(),
         })
@@ -523,25 +668,115 @@ impl TurboEncoder {
     }
 
     fn pick(&self) -> usize {
-        let views: Vec<_> = self
-            .lanes
-            .iter()
-            .map(|lane| LaneView {
-                kind: lane.kind,
-                backlog: lane.counters.backlog.load(Ordering::SeqCst),
-                rate: lane.meter.rate,
-            })
-            .collect();
         let pixels = f64::from(self.config.width) * f64::from(self.config.height);
         let slow = self
             .started
             .is_some_and(|started| arriving_slowly(started.elapsed(), self.submitted, pixels));
-        choose_lane(
-            &views,
-            self.options.chunk_frames,
-            self.options.vt_headroom,
-            slow,
-        )
+        let choose = |views: &[LaneView]| {
+            choose_lane(
+                views,
+                self.options.chunk_frames,
+                self.options.vt_headroom,
+                slow,
+            )
+        };
+        let view = |lane: &Lane| LaneView {
+            kind: lane.kind,
+            backlog: lane.backlog(),
+            rate: lane.meter.rate,
+        };
+        if self.options.runs.is_none() {
+            return choose(&self.lanes.iter().map(view).collect::<Vec<_>>());
+        }
+        let cpu = !slow
+            && self.lanes.iter().any(|lane| lane.kind == LaneKind::X264)
+            && self.group(LaneKind::VideoToolbox).0 > self.options.vt_headroom
+            && self.finish(LaneKind::X264, &self.cpu)
+                < self.finish(LaneKind::VideoToolbox, &self.engine);
+        let kind = if cpu {
+            LaneKind::X264
+        } else {
+            LaneKind::VideoToolbox
+        };
+        (0..self.lanes.len())
+            .filter(|&lane| self.lanes[lane].kind == kind && self.promised(lane) == 0)
+            .min_by_key(|&lane| self.lanes[lane].backlog())
+            .expect("there is a lane of each kind for every run in progress")
+    }
+
+    /// Frames of the chunk `lane` is inside that have not arrived.
+    fn promised(&self, lane: usize) -> usize {
+        self.open
+            .iter()
+            .filter(|open| open.lane == lane)
+            .map(|open| {
+                (open.next..)
+                    .take_while(|&index| !self.starts_chunk(index) && !self.ends_run(index - 1))
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Frames waiting in the lanes of `kind`, and frames they have returned.
+    fn group(&self, kind: LaneKind) -> (usize, u64) {
+        self.lanes
+            .iter()
+            .filter(|lane| lane.kind == kind)
+            .fold((0, 0), |(backlog, done), lane| {
+                (backlog + lane.backlog(), done + lane.done())
+            })
+    }
+
+    /// When the lanes of `kind`, which share one engine or the CPU, would finish another chunk.
+    fn finish(&self, kind: LaneKind, meter: &Meter) -> f64 {
+        let promised: usize = (0..self.lanes.len())
+            .filter(|&lane| self.lanes[lane].kind == kind)
+            .map(|lane| self.promised(lane))
+            .sum();
+        let frames = self.group(kind).0 + promised + self.options.chunk_frames as usize;
+        frames as f64 / meter.rate
+    }
+
+    fn starts_run(&self, index: u64) -> bool {
+        let at = index - self.first.unwrap_or(index);
+        self.options
+            .runs
+            .map_or(at == 0, |runs| at.is_multiple_of(runs.frames))
+    }
+
+    fn ends_run(&self, index: u64) -> bool {
+        self.starts_run(index + 1)
+            || self
+                .options
+                .runs
+                .is_some_and(|runs| index + 1 >= runs.total)
+    }
+
+    fn starts_chunk(&self, index: u64) -> bool {
+        let at = index - self.first.unwrap_or(index);
+        self.options
+            .runs
+            .map_or(at, |runs| at % runs.frames)
+            .is_multiple_of(u64::from(self.options.chunk_frames))
+    }
+
+    /// Takes the run that `index` continues out of `open`, if `index` does not start one.
+    fn continued(&mut self, index: u64) -> Result<Option<Open>> {
+        if self.starts_run(index) {
+            if let Some(runs) = self.options.runs {
+                ensure!(
+                    self.open.len() < runs.parallel,
+                    "frame {index} starts a run while {} are in progress",
+                    self.open.len()
+                );
+            }
+            return Ok(None);
+        }
+        let Some(at) = self.open.iter().position(|open| open.next == index) else {
+            let expected: Vec<_> = self.open.iter().map(|open| open.next).collect();
+            bail!("frame {index} is out of order; expected one of {expected:?}");
+        };
+        Ok(Some(self.open.swap_remove(at)))
     }
 
     fn index_of(&self, pts: Rational) -> Result<u64> {
@@ -565,28 +800,49 @@ impl Encoder for TurboEncoder {
         self.check()?;
         let EncoderFrame::PixelBuffer(buffer) = frame;
         let index = self.index_of(pts)?;
+        let now = Instant::now();
+        let (backlog, done) = self.group(LaneKind::VideoToolbox);
+        self.engine.sample(now, backlog, done);
+        let (backlog, done) = self.group(LaneKind::X264);
+        self.cpu.sample(now, backlog, done);
         for lane in &mut self.lanes {
-            lane.meter.sample(&lane.counters);
+            let (backlog, done) = (lane.backlog(), lane.done());
+            lane.meter.sample(now, backlog, done);
         }
-        let first = *self.first.get_or_insert_with(|| {
-            self.shared.lock().next = index;
-            index
-        });
+        if self.first.is_none() {
+            let first = if self.options.runs.is_some() {
+                0
+            } else {
+                index
+            };
+            self.shared.lock().next = first;
+            self.first = Some(first);
+        }
         self.started.get_or_insert_with(Instant::now);
         ensure!(
-            index == first + self.submitted,
-            "frame {index} is out of order; expected {}",
-            first + self.submitted
+            self.first.is_some_and(|first| index >= first),
+            "frame {index} is out of order; it comes before the first one"
         );
-        let keyframe = self
-            .submitted
-            .is_multiple_of(u64::from(self.options.chunk_frames));
-        if keyframe {
-            self.current = self.pick();
-            self.lanes[self.current].chunks += 1;
+        let continued = self.continued(index)?;
+        let keyframe = self.starts_chunk(index);
+        let current = match continued {
+            Some(open) if !keyframe => open.lane,
+            _ => {
+                let lane = self.pick();
+                self.lanes[lane].chunks += 1;
+                lane
+            }
+        };
+        let ends_run = self.ends_run(index);
+        let ends_chunk = ends_run || self.starts_chunk(index + 1);
+        if !ends_run {
+            self.open.push(Open {
+                next: index + 1,
+                lane: current,
+            });
         }
         self.submitted += 1;
-        let lane = &mut self.lanes[self.current];
+        let lane = &mut self.lanes[current];
         lane.frames += 1;
         lane.counters.backlog.fetch_add(1, Ordering::SeqCst);
         lane.jobs
@@ -596,6 +852,7 @@ impl Encoder for TurboEncoder {
                 buffer,
                 pts,
                 keyframe,
+                ends_chunk,
             })
             .map_err(|_| anyhow::anyhow!("a lane stopped: {:?}", self.shared.error.get()))
     }
@@ -853,5 +1110,19 @@ mod tests {
             0,
             pixels
         ));
+    }
+
+    #[test]
+    fn a_starved_lane_does_not_look_slow() {
+        let run = |backlog: usize| {
+            let mut meter = Meter::new(200.0, 32);
+            let start = meter.sampled_at;
+            for step in 0..=60u64 {
+                meter.sample(start + Duration::from_millis(step * 10), backlog, step / 2);
+            }
+            meter.rate
+        };
+        assert_eq!(run(4), 200.0);
+        assert!((run(40) - 50.0).abs() < 5.0, "{}", run(40));
     }
 }

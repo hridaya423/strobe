@@ -6,6 +6,3 @@ members = ["crates/vrf", "crates/vrf-cli", "crates/vrf-bench", "crates/vrf-blink
 edition = "2024"
 version = "0.1.0"
 license = "Apache-2.0"
-
-[workspace.metadata.blaze.sandbox]
-unsandboxed-build-scripts = ["cef-dll-sys", "nv-flip-sys"]

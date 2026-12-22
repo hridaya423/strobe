@@ -11,7 +11,7 @@ use vrf::gpu::metal::PoolTargets;
 use vrf::mux::Muxer;
 use vrf::sched::Consumer;
 use vrf::sink::Sink;
-use vrf_encode::turbo::{TurboEncoder, TurboOptions};
+use vrf_encode::turbo::{Runs, TurboEncoder, TurboOptions};
 use vrf_encode::videotoolbox::pool::{PixelFormat, PixelPool, PoolBuffer};
 use vrf_encode::videotoolbox::{self, VideoToolboxEncoder};
 use vrf_encode::x264;
@@ -35,9 +35,24 @@ pub fn turbo_default(codec: Codec) -> bool {
 }
 
 fn turbo_options(config: &Config) -> Option<TurboOptions> {
-    config
+    let turbo = config
         .turbo
-        .then(|| TurboOptions::for_frame(config.width, config.height))
+        .then(|| TurboOptions::for_frame(config.width, config.height));
+    let Some(ranges) = config.ranges else {
+        return turbo;
+    };
+    Some(TurboOptions {
+        runs: Some(Runs {
+            total: config.frames,
+            frames: ranges.frames,
+            parallel: ranges.views,
+        }),
+        ..turbo.unwrap_or_else(|| TurboOptions {
+            chunk_frames: config.encoder_config().keyframe_interval,
+            cpu_lane: false,
+            ..TurboOptions::default()
+        })
+    })
 }
 
 struct PoolSlot {
@@ -131,6 +146,7 @@ pub struct Started {
     pub converting: Converting,
     pub keep: Keep,
     pub submit: Submit,
+    pub views: usize,
 }
 
 pub fn start(
@@ -170,6 +186,7 @@ pub fn start(
         converting,
         keep: key,
         submit,
+        views: config.ranges.map_or(usize::MAX, |ranges| ranges.views),
     })
 }
 
@@ -203,7 +220,7 @@ pub struct Converting {
 }
 
 impl Converting {
-    pub fn spec(&self) -> ConvertingSpec {
+    pub fn spec(&self, _view: usize) -> ConvertingSpec {
         ConvertingSpec {
             pool: self.pool.clone(),
             chroma: self.chroma,

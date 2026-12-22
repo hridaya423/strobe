@@ -505,8 +505,193 @@ fn idle_daemon_exits_by_itself() -> Result<()> {
     Ok(())
 }
 
+struct PrivateTemp(PathBuf);
+
+impl PrivateTemp {
+    fn new(tag: &str) -> Result<PrivateTemp> {
+        let dir = socket_dir().join(format!("vrf-exit-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(PrivateTemp(dir))
+    }
+
+    fn render(&self, project: &Path, out: &Path) -> Command {
+        let mut command = vrf(&socket_dir().join("vrf-cli-nothing.sock"));
+        command
+            .envs([("TMPDIR", &self.0), ("TMP", &self.0), ("TEMP", &self.0)])
+            .env("VRF_CACHE_DIR", work_dir().join("exit-cache"))
+            .args(["render", project.to_str().unwrap(), "--hyperframes"])
+            .arg(hyperframes_package())
+            .args(["--no-daemon", "--views", "2", "--no-turbo", "-o"])
+            .arg(out);
+        command
+    }
+
+    fn caches(&self) -> Result<Vec<String>> {
+        Ok(fs::read_dir(&self.0)?
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.starts_with("vrf-blink-"))
+            .collect())
+    }
+
+    fn helpers(&self) -> Result<Vec<String>> {
+        let output = if cfg!(windows) {
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
+                ])
+                .output()?
+        } else {
+            Command::new("ps")
+                .args(["-axww", "-o", "command="])
+                .output()?
+        };
+        let dir = self.0.file_name().unwrap().to_str().unwrap();
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.contains(dir) && line.contains("--type="))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn no_helpers_within(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let helpers = self.helpers()?;
+            if helpers.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "helpers outlived their render:\n{}",
+                helpers.join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for PrivateTemp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn a_render_exits_0_and_leaves_no_helper_and_no_cache() -> Result<()> {
+    let temp = PrivateTemp::new("done")?;
+    let out = work_dir().join("exit-done.mp4");
+    let output = temp.render(&hyperframes_project()?, &out).output()?;
+    ensure!(
+        output.status.code() == Some(0),
+        "{}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        String::from_utf8_lossy(&output.stdout).contains("30 frames"),
+        "the summary line was lost: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    temp.no_helpers_within(Duration::from_secs(2))?;
+    ensure!(
+        cfg!(windows) || temp.caches()?.is_empty(),
+        "left {:?}",
+        temp.caches()?
+    );
+    ensure!(frames_hash(&out)?.split(',').count() == 30);
+    Ok(())
+}
+
+fn a_failed_render_exits_1_and_leaves_no_helper_and_no_cache() -> Result<()> {
+    let temp = PrivateTemp::new("fail")?;
+    let out = work_dir().join("exit-fail.mp4");
+    let _ = fs::remove_file(&out);
+    let output = temp
+        .render(&hyperframes_project()?, &out)
+        .args(["--frames", "100-120"])
+        .output()?;
+    ensure!(output.status.code() == Some(1), "{}", output.status);
+    ensure!(
+        String::from_utf8_lossy(&output.stderr).contains("error: "),
+        "the error was lost: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(!out.exists(), "a failed render left a file");
+    temp.no_helpers_within(Duration::from_secs(2))?;
+    ensure!(
+        cfg!(windows) || temp.caches()?.is_empty(),
+        "left {:?}",
+        temp.caches()?
+    );
+    Ok(())
+}
+
+fn a_cancelled_render_leaves_no_helper_and_the_next_one_removes_its_cache() -> Result<()> {
+    let temp = PrivateTemp::new("cancel")?;
+    let project = hyperframes_project()?;
+    let page = fs::read_to_string(project.join("index.html"))?;
+    fs::write(
+        project.join("index.html"),
+        page.replace("data-duration=\"1\"", "data-duration=\"600\""),
+    )?;
+    let mut command = temp.render(&project, &work_dir().join("exit-cancel.mp4"));
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !temp
+        .helpers()?
+        .iter()
+        .any(|h| h.contains("--type=renderer"))
+    {
+        ensure!(
+            child.try_wait()?.is_none() && Instant::now() < deadline,
+            "the render never started its views"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    #[cfg(unix)]
+    Command::new("kill")
+        .args(["-INT", "--", &format!("-{}", child.id())])
+        .status()?;
+    #[cfg(windows)]
+    child.kill()?;
+    let status = child.wait()?;
+    ensure!(!status.success(), "a cancelled render succeeded");
+    temp.no_helpers_within(Duration::from_secs(10))?;
+
+    let out = work_dir().join("exit-after-cancel.mp4");
+    let output = temp.render(&hyperframes_project()?, &out).output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        cfg!(windows) || temp.caches()?.is_empty(),
+        "left {:?}",
+        temp.caches()?
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
-    let cases: [Case; 6] = [
+    let cases: [Case; 9] = [
+        (
+            "cli_a_render_exits_0_and_leaves_nothing",
+            a_render_exits_0_and_leaves_no_helper_and_no_cache,
+        ),
+        (
+            "cli_a_failed_render_exits_1_and_leaves_nothing",
+            a_failed_render_exits_1_and_leaves_no_helper_and_no_cache,
+        ),
+        (
+            "cli_a_cancelled_render_leaves_nothing_after_the_next",
+            a_cancelled_render_leaves_no_helper_and_the_next_one_removes_its_cache,
+        ),
         ("cli_falls_back_without_a_daemon", fallback_without_a_daemon),
         (
             "cli_warm_daemon_is_fast_and_matches_the_fallback",

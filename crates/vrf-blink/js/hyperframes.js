@@ -379,6 +379,20 @@
     return Math.max(0, low - 1);
   };
 
+  const sourceFrames = (pts, timescale, clip) => {
+    const perRun = clip.segmentFrames ?? Infinity;
+    const runs = new Map();
+    const run = (first) => {
+      const start = clip.start + first / (clip.fps[0] / clip.fps[1]);
+      return extractionSlots(pts, timescale, first === 0 ? clip : { ...clip, start, seek: start - clip.offset });
+    };
+    return (slot) => {
+      const first = Number.isFinite(perRun) ? Math.floor(slot / perRun) * perRun : 0;
+      if (!runs.has(first)) runs.set(first, run(first));
+      return sourceFrameAtSlot(runs.get(first), slot - first);
+    };
+  };
+
   const nativeClips = new Map();
   const nativeSurfaces = new Map();
 
@@ -390,7 +404,7 @@
       const jpeg = { bt709: String(native.params.matrix) === '709', full: Boolean(native.params.full) };
       native.opened = video.open(`${native.params.path}#${id}`, jpeg).then((clip) => {
         if (!clip) throw new Error(`video "${id}" (${native.params.path}) cannot be decoded natively: ${video.refusal()}`);
-        native.slots = extractionSlots(clip.pts, clip.timescale, native.params);
+        native.frameAt = sourceFrames(clip.pts, clip.timescale, native.params);
         return clip;
       });
     }
@@ -431,7 +445,7 @@
     const native = nativeClip(id);
     const clip = await native.opened;
     const surface = nativeSurface(id);
-    const k = sourceFrameAtSlot(native.slots, slot);
+    const k = native.frameAt(slot);
     prefetchFrame(surface, clip, k);
     const image = await surface.images.get(k);
     for (const other of surface.images.keys()) if (other < k) surface.images.delete(other);
@@ -439,7 +453,7 @@
     surface.shown = k;
     surface.image = image;
     for (const ahead of [1, 2]) {
-      const next = sourceFrameAtSlot(native.slots, slot + ahead);
+      const next = native.frameAt(slot + ahead);
       if (next !== k) prefetchFrame(surface, clip, next);
     }
     return surface;
@@ -451,6 +465,31 @@
       surface.image?.remove();
       nativeSurfaces.delete(id);
     }
+  };
+
+  const warmed = new Map();
+
+  const warm = (src, crossOrigin) => {
+    if (warmed.has(src)) return;
+    const image = new Image();
+    if (crossOrigin) image.crossOrigin = crossOrigin;
+    image.src = src;
+    const entry = { image, decoded: false };
+    image.decode().then(
+      () => {
+        entry.decoded = true;
+      },
+      () => warmed.delete(src),
+    );
+    warmed.set(src, entry);
+  };
+
+  const shownDecoded = (img, src) => Boolean(warmed.get(src)?.decoded) && img.complete && img.currentSrc === new URL(src, document.baseURI).href;
+
+  const warmAhead = (entries) => {
+    const wanted = new Set(entries.flatMap((entry) => (entry.src === undefined ? [] : [entry.src, ...(entry.ahead ?? [])])));
+    for (const src of warmed.keys()) if (!wanted.has(src)) warmed.delete(src);
+    for (const entry of entries) for (const src of entry.ahead ?? []) warm(src, entry.crossOrigin);
   };
 
   const injectVideoFrames = async (entries) => {
@@ -520,15 +559,18 @@
         if (entry.crossOrigin) img.crossOrigin = entry.crossOrigin;
         else img.removeAttribute('crossorigin');
         img.src = entry.src;
-        decodes.push(
-          img.decode().catch((error) => {
-            throw new Error(`Video frame for "${entry.id}" failed to load (${entry.src}): ${error instanceof Error ? error.message : String(error)}`);
-          }),
-        );
+        if (!shownDecoded(img, entry.src)) {
+          decodes.push(
+            img.decode().catch((error) => {
+              throw new Error(`Video frame for "${entry.id}" failed to load (${entry.src}): ${error instanceof Error ? error.message : String(error)}`);
+            }),
+          );
+        }
       }
       img.style.opacity = String(Number.isNaN(opacity) ? 1 : opacity);
       published.push(img);
     }
+    warmAhead(entries);
     for (const { img, surface: pending } of natives) {
       const surface = await pending;
       surface.image.className = img.className;
@@ -661,5 +703,5 @@
   };
 
   window.__vrf = window.__vrf || {};
-  window.__vrf.hf = { init, seek, extractionSlots, sourceFrameAtSlot, seekTime, quantizeTime, videos, staticFrames, compositePrepare, compositeFinish, real };
+  window.__vrf.hf = { init, seek, extractionSlots, sourceFrameAtSlot, sourceFrames, seekTime, quantizeTime, videos, staticFrames, compositePrepare, compositeFinish, real };
 })();

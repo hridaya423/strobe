@@ -150,7 +150,7 @@ export async function launch({ gpu = false, windowSize } = {}) {
       ws.close();
       child.kill();
       await new Promise((resolve) => child.on('exit', resolve));
-      rmSync(profile, { recursive: true, force: true });
+      rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     },
   };
 }

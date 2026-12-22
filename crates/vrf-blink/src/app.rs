@@ -1,17 +1,19 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cef::{args::Args, rc::Rc as _, *};
 
-use crate::scheme;
 use crate::video::VideoRenderHandler;
 #[cfg(windows)]
 use crate::win;
 #[cfg(target_os = "macos")]
 use crate::{bundle, mac};
+use crate::{process, scheme};
 
 const FLAGS: [&str; 14] = [
     "disable-features=LocalNetworkAccessChecks",
@@ -84,7 +86,7 @@ fn apply_flags(command_line: &mut CommandLine) {
     if command_line.has_switch(Some(&"disable-gpu-rasterization".into())) != 0
         && !extra.contains("num-raster-threads")
     {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = thread::available_parallelism().map_or(4, |n| n.get());
         command_line.append_switch_with_value(
             Some(&"num-raster-threads".into()),
             Some(&threads.to_string().as_str().into()),
@@ -257,8 +259,38 @@ impl<T: Clone> Clone for OnUi<T> {
 }
 
 /// Runs `work` on a worker thread while the calling thread, which must be the process main
-/// thread, serves CEF as its UI thread. Helper processes never return from this call.
+/// thread, serves CEF as its UI thread, then shuts CEF down. Helper processes never return from
+/// this call.
 pub fn run<R: Send + 'static>(work: impl FnOnce(Ui) -> R + Send + 'static) -> R {
+    let (cache, result) = serve(work);
+    let Ok(result) = result else {
+        let _ = std::fs::remove_dir_all(&cache);
+        exit(101);
+    };
+    shutdown();
+    let _ = std::fs::remove_dir_all(&cache);
+    result
+}
+
+/// Like [`run`], for a process that exists for this one piece of work: once `work` returns, the
+/// helper processes are killed and the cache directory removed without CEF's orderly shutdown,
+/// and the process exits with the code `finish` returns. `finish` must not use CEF. On Windows
+/// this process still holds files in the cache directory, so the next start removes it.
+pub fn run_and_exit<R: Send + 'static>(
+    work: impl FnOnce(Ui) -> R + Send + 'static,
+    finish: impl FnOnce(R) -> i32,
+) -> ! {
+    let (cache, result) = serve(work);
+    process::kill_helpers();
+    if cfg!(not(windows)) {
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+    process::leave(result.map_or(101, finish))
+}
+
+fn serve<R: Send + 'static>(
+    work: impl FnOnce(Ui) -> R + Send + 'static,
+) -> (PathBuf, thread::Result<R>) {
     #[cfg(target_os = "macos")]
     let exe = std::env::current_exe().expect("no executable path");
     #[cfg(target_os = "macos")]
@@ -303,7 +335,9 @@ pub fn run<R: Send + 'static>(work: impl FnOnce(Ui) -> R + Send + 'static) -> R 
     }
     assert_eq!(code, -1, "browser process expected");
 
-    let cache = std::env::temp_dir().join(format!("vrf-blink-{}", std::process::id()));
+    let temp = std::env::temp_dir();
+    let cache = temp.join(process::cache_name());
+    thread::spawn(move || process::remove_stale_caches(&temp));
     let settings = Settings {
         no_sandbox: true as _,
         windowless_rendering_enabled: true as _,
@@ -328,7 +362,7 @@ pub fn run<R: Send + 'static>(work: impl FnOnce(Ui) -> R + Send + 'static) -> R 
     let done = Arc::new(AtomicBool::new(false));
     let worker = {
         let (done, wake) = (done.clone(), wake.clone());
-        std::thread::spawn(move || {
+        thread::spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| work(Ui(()))));
             done.store(true, Ordering::Release);
             wake.schedule(0);
@@ -343,11 +377,5 @@ pub fn run<R: Send + 'static>(work: impl FnOnce(Ui) -> R + Send + 'static) -> R 
     if let Some(file) = trace {
         end_trace(&file);
     }
-    let Ok(result) = result else {
-        let _ = std::fs::remove_dir_all(&cache);
-        exit(101);
-    };
-    shutdown();
-    let _ = std::fs::remove_dir_all(&cache);
-    result
+    (cache, result)
 }

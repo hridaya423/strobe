@@ -515,6 +515,39 @@ describe('item 23: video pre-extraction page side', () => {
     await hf.close();
   });
 
+  test('item_23_frames_decoded_ahead_are_not_awaited_inside_the_seek_and_look_the_same', async () => {
+    const dir = videoProject();
+    const src = (n) => `/frames/${String(n).padStart(5, '0')}.jpg`;
+    const run = async (ahead) => {
+      const hf = await openHf(browser, dir, { init: { skipVideoIds: ['v'] } });
+      await hf.page.evaluate(`(() => {
+        window.__awaited = 0;
+        const decode = HTMLImageElement.prototype.decode;
+        HTMLImageElement.prototype.decode = function () {
+          if (this.classList.contains('__render_frame__')) window.__awaited++;
+          return decode.call(this);
+        };
+      })()`);
+      const awaited = [];
+      const shots = [];
+      for (let k = 0; k < 4; k++) {
+        const next = ahead ? { ahead: [src(k + 2), src(k + 3)] } : {};
+        await hf.seek(3, { videos: [{ id: 'v', src: src(k + 1), ...next }] });
+        awaited.push(await hf.page.evaluate('window.__awaited'));
+        shots.push((await hf.page.screenshot()).toString('base64'));
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      await hf.close();
+      return { awaited, shots };
+    };
+    const plain = await run(false);
+    const warmed = await run(true);
+    assert.deepEqual(plain.awaited, [1, 2, 3, 4]);
+    assert.deepEqual(warmed.awaited, [1, 1, 1, 1]);
+    assert.deepEqual(warmed.shots, plain.shots);
+    assert.equal(new Set(plain.shots).size, 4);
+  });
+
   test('item_23_video_outside_its_window_shows_no_frame', async () => {
     const hf = await openHf(browser, videoProject(), { init: { skipVideoIds: ['v'] } });
     await hf.seek(3, { videos: [{ id: 'v', src: '/frames/00004.jpg' }] });

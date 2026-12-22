@@ -1,8 +1,8 @@
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,7 @@ use crate::{Paint, View};
 const WINDOW: usize = 32;
 const MEMORY_BUDGET: u64 = 3 << 29;
 const MAX_MEMORY_BUDGET: u64 = 3 << 30;
+const RANGE_BUFFERS: usize = 24;
 const MIN_RUN: u64 = 80;
 const LEAD_IN_RUNS: u64 = 10;
 const MIN_RUN_LEAD_INS: u64 = 4;
@@ -54,6 +55,18 @@ pub struct Config {
     /// An estimate of what each frame costs to render, used to claim the slowest fixed ranges
     /// first.
     pub costs: Option<Vec<f64>>,
+    /// The audio track's bits per second, so that the muxer leaves room for it between the video.
+    /// 0 until the render is known to have sound.
+    pub audio_bit_rate: Arc<AtomicU32>,
+    pub(crate) ranges: Option<Ranges>,
+}
+
+/// Fixed ranges of `frames` frames, of which `views` render at once. Each view's frames go to an
+/// encoder session of its own as they come, instead of waiting for the frames before them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ranges {
+    pub frames: u64,
+    pub views: usize,
 }
 
 impl Config {
@@ -72,6 +85,8 @@ impl Config {
             colour: ColourSpace::BT709,
             jpeg_capture: false,
             costs: None,
+            audio_bit_rate: Arc::default(),
+            ranges: None,
         }
     }
 
@@ -235,6 +250,7 @@ pub struct LaneSpec {
     converting: ConvertingSpec,
     width: u32,
     height: u32,
+    keeps_last: bool,
 }
 
 impl LaneSpec {
@@ -244,6 +260,7 @@ impl LaneSpec {
             producer: self.producer,
             width: self.width,
             height: self.height,
+            last: self.keeps_last.then_some(None),
             repeats: 0,
             skipped: 0,
             convert: Vec::new(),
@@ -258,6 +275,7 @@ pub struct Lane {
     producer: Producer<Frame>,
     width: u32,
     height: u32,
+    last: Option<Option<(u64, Frame)>>,
     pub repeats: u64,
     pub skipped: u64,
     pub convert: Vec<Duration>,
@@ -277,28 +295,45 @@ impl Lane {
         let step = Instant::now();
         let buffer = self.converting.convert(index, paint)?;
         self.convert.push(step.elapsed());
+        if let Some(last) = &mut self.last {
+            *last = Some((index, buffer.clone()));
+        }
         self.producer.submit(index, Submission::Frame(buffer))
+    }
+
+    fn copy(&mut self, index: u64) -> Result<()> {
+        let submission = match &mut self.last {
+            None => Submission::Repeat,
+            Some(Some((last, buffer))) if *last + 1 == index => {
+                *last = index;
+                Submission::Frame(buffer.clone())
+            }
+            Some(_) => bail!("frame {index} cannot repeat a frame of another range"),
+        };
+        self.producer.submit(index, submission)
     }
 
     /// Queues frame `index` as a copy of the one before it.
     pub fn repeat(&mut self, index: u64) -> Result<()> {
         self.repeats += 1;
-        self.producer.submit(index, Submission::Repeat)
+        self.copy(index)
     }
 
     /// Queues frame `index` as a copy of the one before it, because the page proved it did not
     /// change and no begin frame was sent.
     pub fn skip(&mut self, index: u64) -> Result<()> {
         self.skipped += 1;
-        self.producer.submit(index, Submission::Repeat)
+        self.copy(index)
     }
 
-    pub fn spec(&self) -> LaneSpec {
+    /// What the thread of view `view` needs. The pipeline's own lane is view 0.
+    pub fn spec(&self, view: usize) -> LaneSpec {
         LaneSpec {
             producer: self.producer.clone(),
-            converting: self.converting.spec(),
+            converting: self.converting.spec(view),
             width: self.width,
             height: self.height,
+            keeps_last: self.last.is_some(),
         }
     }
 }
@@ -310,6 +345,7 @@ pub struct Pipeline<'w> {
     submit: Submit,
     warm: &'w mut Warm,
     keep: Keep,
+    views: usize,
 }
 
 impl Deref for Pipeline<'_> {
@@ -328,26 +364,30 @@ impl DerefMut for Pipeline<'_> {
 
 impl<'w> Pipeline<'w> {
     pub fn new(config: &Config, out: &Path, warm: &'w mut Warm) -> Result<Pipeline<'w>> {
-        let (producer, consumer) =
-            sched::ordered::<Frame>(config.window.max(config.frames as usize));
+        let (producer, consumer) = match config.ranges {
+            Some(_) => sched::arrival::<Frame>(),
+            None => sched::ordered::<Frame>(config.window.max(config.frames as usize)),
+        };
         let container = match config.codec {
             Codec::ProRes422 => Container::Mov,
             Codec::H264 | Codec::Hevc | Codec::Av1 => Container::Mp4,
         };
-        let sink = Sink::new(
-            Muxer::create(out, container, config.frame_rate.num as u32)?,
-            config.frame_rate.den as u32,
-        );
+        let mut muxer = Muxer::create(out, container, config.frame_rate.num as u32)?;
+        muxer.reserve(config.frames, config.frame_rate.den as u32)?;
+        muxer.interleave(config.audio_bit_rate.clone());
+        let sink = Sink::new(muxer, config.frame_rate.den as u32);
         let Started {
             converting,
             keep,
             submit,
+            views,
         } = start(config, warm, consumer, sink)?;
         let lane = Lane {
             converting,
             producer,
             width: config.width,
             height: config.height,
+            last: config.ranges.is_some().then_some(None),
             repeats: 0,
             skipped: 0,
             convert: Vec::new(),
@@ -357,6 +397,7 @@ impl<'w> Pipeline<'w> {
             submit,
             warm,
             keep,
+            views,
         })
     }
 
@@ -368,6 +409,7 @@ impl<'w> Pipeline<'w> {
             submit,
             warm,
             keep,
+            ..
         } = self;
         let Lane {
             converting,
@@ -466,6 +508,14 @@ fn memory_budget() -> u64 {
     })
 }
 
+/// Whether every frame of a render fits in the smallest memory budget. Such a render of fixed
+/// ranges takes one session on Windows: NVENC keeps up with all the views, but opens its sessions
+/// one after another, and no view starts before the last. The answer changes the file, so it does
+/// not depend on the machine.
+fn fits_whole(frames: u64, frame_bytes: u64) -> bool {
+    frames + POOL_MARGIN as u64 <= MEMORY_BUDGET / frame_bytes
+}
+
 /// How a render is split across views: frames are dealt in contiguous runs of `run`, and each
 /// view seeks and paints `lead_in` frames before its run and discards them, because a page's
 /// output can depend on the frames before it, and on their having been painted, not only seeked.
@@ -476,7 +526,9 @@ fn memory_budget() -> u64 {
 /// view from its first frame with no lead-in, which is how HyperFrames' workers render. The
 /// compositor keeps raster state of `will-change` layers from the frame where each layer first
 /// painted, so a range's pixels depend on where its view started; fixed ranges make every
-/// output independent of the view count and equal to HyperFrames' with as many workers.
+/// output independent of the view count and equal to HyperFrames' with as many workers. Every view
+/// has its own encoder session then, so no frame waits for the ranges before it, except in a
+/// render short enough to wait in memory on Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub views: usize,
@@ -563,17 +615,15 @@ impl Plan {
         self
     }
 
-    /// The heaviest fixed ranges by `costs`, as many as the memory budget holds beside the
-    /// window, to be claimed before the rest. A range claimed early waits whole in the reorder
-    /// buffer, and the slowest range no longer runs alone at the end.
-    fn moved(&self, costs: Option<&[f64]>, frame_bytes: u64) -> Vec<u64> {
+    /// The fixed ranges from the heaviest by `costs` to the lightest, the order to claim them in,
+    /// so that the slowest range does not run alone at the end.
+    fn heaviest_first(&self, costs: Option<&[f64]>) -> Vec<u64> {
         let (Some(ranges), Some(costs)) = (self.ranges, costs) else {
             return Vec::new();
         };
         if ranges <= self.views as u64 {
             return Vec::new();
         }
-        let spare = (allowed(frame_bytes) as u64).saturating_sub(self.window() as u64) / self.run;
         let cost = |range: u64| -> f64 {
             costs
                 .iter()
@@ -584,15 +634,15 @@ impl Plan {
         let ranges = ranges.min((costs.len() as u64).div_ceil(self.run));
         let mut order: Vec<u64> = (0..ranges).collect();
         order.sort_by(|a, b| cost(*b).total_cmp(&cost(*a)));
-        order.truncate(spare as usize);
         order
     }
 
-    /// Cuts `run` until the buffers the window needs fit in the memory budget.
+    /// Cuts `run` until the buffers the window needs fit in the memory budget. Views of fixed
+    /// ranges only need the frames inside the encoder, whatever the length of their range.
     fn fit(mut self, frame_bytes: u64) -> Plan {
         let allowed = allowed(frame_bytes);
         if let Some(ranges) = self.ranges {
-            let fits = 1 + (allowed as u64).saturating_sub(1) / (self.run + 1);
+            let fits = (allowed / RANGE_BUFFERS) as u64;
             let views = (self.views as u64).min(fits).max(1);
             self.views = ranges.div_ceil(ranges.div_ceil(views)) as usize;
         } else if self.views > 1 {
@@ -801,7 +851,18 @@ struct Shared<'a, T> {
     on_frame: &'a (dyn Fn(u64, u64, &T) -> Result<()> + Sync),
     opened: Mutex<mpsc::Receiver<Result<View>>>,
     open: &'a (dyn Fn() -> Result<View> + Sync),
+    closing: mpsc::Sender<View>,
     seek: &'a (dyn Fn(&mut View, u64, bool) -> Result<(T, bool)> + Sync),
+}
+
+impl<T> Shared<'_, T> {
+    /// Hands `view` to the closing thread. A browser takes tens of milliseconds to close, and
+    /// nothing in the render needs it closed.
+    fn close(&self, view: View) -> Result<()> {
+        self.closing
+            .send(view)
+            .map_err(|_| anyhow!("the closing thread stopped"))
+    }
 }
 
 struct Worker<T> {
@@ -933,8 +994,7 @@ fn drive<T>(shared: &Shared<T>, mut handoff: Handoff) -> Result<Worker<T>> {
             tl(format_args!("open"));
             let fresh = (shared.open)()?;
             tl(format_args!("opened"));
-            std::mem::replace(&mut view, fresh).close()?;
-            tl(format_args!("closed"));
+            shared.close(std::mem::replace(&mut view, fresh))?;
             last = None;
         }
         tl(format_args!("range {from} {to}"));
@@ -996,7 +1056,7 @@ fn drive<T>(shared: &Shared<T>, mut handoff: Handoff) -> Result<Worker<T>> {
     handoff.wait()?;
     tl(format_args!("done"));
     view.check_project()?;
-    view.close()?;
+    shared.close(view)?;
     Ok(worker)
 }
 
@@ -1023,17 +1083,29 @@ pub fn render_runs<T: Send>(
     let frame_bytes = u64::from(config.width) * u64::from(config.height) * 3 / 2;
     let plan = plan.fit(frame_bytes).sized(config.frames);
     let mut config = config.clone();
-    let moved = plan.moved(config.costs.as_deref(), frame_bytes);
+    let moved = plan.heaviest_first(config.costs.as_deref());
     tl(format_args!("moved {moved:?}"));
-    config.window = config
-        .window
-        .max(plan.window() + moved.len() * plan.run as usize);
     config.turbo &= plan.turbo;
     config.sessions = plan.sessions.max(1);
     tl(format_args!("render_runs"));
     let views = (plan.views as u64)
         .min(config.frames.div_ceil(plan.run))
         .max(1) as usize;
+    let whole = cfg!(windows) && plan.ranges.is_some() && fits_whole(config.frames, frame_bytes);
+    config.ranges = plan.ranges.filter(|_| !whole).map(|_| Ranges {
+        frames: plan.run,
+        views,
+    });
+    let capacity = if whole {
+        config.window = config.frames as usize;
+        usize::MAX
+    } else if config.ranges.is_some() {
+        config.window = RANGE_BUFFERS * views;
+        usize::MAX
+    } else {
+        config.window = config.window.max(plan.window());
+        config.window
+    };
     thread::scope(|opens| {
         let (ready, opened) = mpsc::channel();
         for _ in 0..views {
@@ -1047,23 +1119,27 @@ pub fn render_runs<T: Send>(
         let mut pipeline = Pipeline::new(&config, out, warm)?;
         let pipeline_s = step.elapsed();
         tl(format_args!("pipeline {pipeline_s:?}"));
-        let specs: Vec<LaneSpec> = (1..views).map(|_| pipeline.spec()).collect();
+        let views = pipeline.views.min(views);
+        let specs: Vec<LaneSpec> = (1..views).map(|view| pipeline.spec(view)).collect();
         let aborter = pipeline.producer.clone();
+        let (closing, closed) = mpsc::channel::<View>();
+        let closer = opens.spawn(move || {
+            closed
+                .into_iter()
+                .map(View::close)
+                .fold(Ok(()), Result::and)
+        });
         let shared = Shared {
             first,
             plan,
             watchdog: config.watchdog,
             skip: config.skip.as_ref(),
-            claims: Claims::new(
-                &Plan { views, ..plan },
-                config.frames,
-                &moved,
-                config.window,
-            ),
+            claims: Claims::new(&Plan { views, ..plan }, config.frames, &moved, capacity),
             done: AtomicU64::new(0),
             on_frame: &on_frame,
             opened: Mutex::new(opened),
             open: &open,
+            closing,
             seek: &seek,
         };
         let failure = Mutex::new(None);
@@ -1097,12 +1173,15 @@ pub fn render_runs<T: Send>(
         });
         drop(aborter);
         tl(format_args!("workers joined"));
+        drop(shared);
         let finished = pipeline.finish();
         tl(format_args!("finished"));
         if let Some(error) = failure.into_inner().unwrap() {
             return Err(error);
         }
         let (muxer, encode) = finished?;
+        closer.join().expect("the closing thread panicked")?;
+        tl(format_args!("closed"));
         let mut stats = Stats {
             elapsed: started.elapsed(),
             pipeline: pipeline_s,
@@ -1258,15 +1337,15 @@ mod tests {
         let mut costs = vec![1.0; 100];
         costs[80..].fill(5.0);
         costs[20..40].fill(3.0);
-        let moved = plan.moved(Some(&costs), 1920 * 1080 * 3 / 2);
-        assert_eq!(moved[..2], [4, 1]);
-        let claims = Claims::new(&plan, 100, &moved[..2], usize::MAX);
+        let order = plan.heaviest_first(Some(&costs));
+        assert_eq!(order, [4, 1, 0, 2, 3]);
+        let claims = Claims::new(&plan, 100, &order, usize::MAX);
         let order: Vec<_> = std::iter::from_fn(|| claims.claim()).collect();
         assert_eq!(order, [(80, 100), (20, 40), (0, 20), (40, 60), (60, 80)]);
         assert!(
             Plan::new(5, 7)
                 .ranged(5, 100)
-                .moved(Some(&costs), 1)
+                .heaviest_first(Some(&costs))
                 .is_empty()
         );
     }
@@ -1276,7 +1355,7 @@ mod tests {
         let plan = Plan::new(4, 7).ranged(8, 10);
         let mut costs = vec![1.0; 10];
         costs[8..].fill(5.0);
-        let moved = plan.moved(Some(&costs), 1);
+        let moved = plan.heaviest_first(Some(&costs));
         assert!(moved.iter().all(|range| range * plan.run < 10), "{moved:?}");
         let claims = Claims::new(&plan, 10, &moved, 4);
         let mut claimed: Vec<_> = std::iter::from_fn(|| {
@@ -1307,14 +1386,22 @@ mod tests {
     }
 
     #[test]
-    fn ranged_views_shrink_to_fit_the_memory_the_ranges_need() {
-        let plan = Plan::new(8, 7).ranged(8, 1185);
+    fn only_a_short_render_fits_whole() {
+        let hd = 1920 * 1080 * 3 / 2;
+        assert!(fits_whole(300, hd));
+        assert!(!fits_whole(1800, hd));
+        assert!(!fits_whole(300, 4 * hd));
+    }
+
+    #[test]
+    fn a_long_render_keeps_its_views() {
         let frame_bytes = 1920 * 1080 * 3 / 2;
-        let fitted = plan.fit(frame_bytes);
-        assert_eq!(fitted.run, 149);
-        assert!(fitted.views >= 1 && fitted.views < 8);
-        let ahead = (fitted.views as u64 - 1) * fitted.run + fitted.views as u64;
-        assert!(ahead * frame_bytes <= memory_budget());
+        for frames in [90, 1800, 9000, 108_000] {
+            let plan = Plan::new(8, 7).ranged(8, frames);
+            assert_eq!(plan.fit(frame_bytes), plan);
+        }
+        let large = Plan::new(8, 7).ranged(8, 1800).fit(7680 * 4320 * 3 / 2);
+        assert!(large.views >= 1 && large.views < 8, "{}", large.views);
     }
 
     #[test]
