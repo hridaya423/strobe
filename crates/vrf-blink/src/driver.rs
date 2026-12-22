@@ -508,6 +508,14 @@ fn memory_budget() -> u64 {
     })
 }
 
+/// Whether every frame of a render fits in the smallest memory budget. Such a render of fixed
+/// ranges takes one session on Windows: NVENC keeps up with all the views, but opens its sessions
+/// one after another, and no view starts before the last. The answer changes the file, so it does
+/// not depend on the machine.
+fn fits_whole(frames: u64, frame_bytes: u64) -> bool {
+    frames + POOL_MARGIN as u64 <= MEMORY_BUDGET / frame_bytes
+}
+
 /// How a render is split across views: frames are dealt in contiguous runs of `run`, and each
 /// view seeks and paints `lead_in` frames before its run and discards them, because a page's
 /// output can depend on the frames before it, and on their having been painted, not only seeked.
@@ -519,7 +527,8 @@ fn memory_budget() -> u64 {
 /// compositor keeps raster state of `will-change` layers from the frame where each layer first
 /// painted, so a range's pixels depend on where its view started; fixed ranges make every
 /// output independent of the view count and equal to HyperFrames' with as many workers. Every view
-/// has its own encoder session then, so no frame waits for the ranges before it.
+/// has its own encoder session then, so no frame waits for the ranges before it, except in a
+/// render short enough to wait in memory on Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub views: usize,
@@ -1082,11 +1091,15 @@ pub fn render_runs<T: Send>(
     let views = (plan.views as u64)
         .min(config.frames.div_ceil(plan.run))
         .max(1) as usize;
-    config.ranges = plan.ranges.map(|_| Ranges {
+    let whole = cfg!(windows) && plan.ranges.is_some() && fits_whole(config.frames, frame_bytes);
+    config.ranges = plan.ranges.filter(|_| !whole).map(|_| Ranges {
         frames: plan.run,
         views,
     });
-    let capacity = if config.ranges.is_some() {
+    let capacity = if whole {
+        config.window = config.frames as usize;
+        usize::MAX
+    } else if config.ranges.is_some() {
         config.window = RANGE_BUFFERS * views;
         usize::MAX
     } else {
@@ -1370,6 +1383,14 @@ mod tests {
         });
         claims.cancel();
         assert_eq!(claims.claim(), None);
+    }
+
+    #[test]
+    fn only_a_short_render_fits_whole() {
+        let hd = 1920 * 1080 * 3 / 2;
+        assert!(fits_whole(300, hd));
+        assert!(!fits_whole(1800, hd));
+        assert!(!fits_whole(300, 4 * hd));
     }
 
     #[test]
